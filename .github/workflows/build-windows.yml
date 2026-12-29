@@ -22,6 +22,7 @@ jobs:
           --icon logo.ico
           --add-data "a_media_presenter_tp_logo.png;."
           --collect-all faster_whisper
+          --collect-all av
           --collect-all ctranslate2
           --collect-all imageio_ffmpeg
           --collect-all uvicorn
