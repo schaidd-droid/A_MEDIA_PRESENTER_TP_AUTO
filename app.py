@@ -1,0 +1,1324 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+A Media Presenter TP — Auto (v0.2)
+Teleprompter sincronizado com transcrição automática + ferramentas.
+
+Funcionalidades:
+  • Transcrição automática (Whisper) só com o MP3
+  • Linhas de teleprompter agrupadas por ritmo/pausas
+  • Rolagem sincronizada + seta lateral
+  • Destaque de linha e modo karaoke (palavra a palavra)
+  • Edição manual de texto e tempos
+  • Offset global, velocidade de reprodução
+  • Espelho, tamanho da fonte
+  • Exportar SRT, VTT, TXT, JSON (projeto)
+  • Gerar vídeo MP4 simples
+  • Seek, atalhos de teclado
+  • Modo Telão (fullscreen)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import socket
+import sys
+import webbrowser
+import tempfile
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, UploadFile, HTTPException, Query
+from fastapi.responses import HTMLResponse, FileResponse, Response
+from faster_whisper import WhisperModel
+from pydub import AudioSegment
+from PIL import Image, ImageDraw, ImageFont
+
+def _setup_ffmpeg() -> str:
+    """Usa ffmpeg embutido (imageio-ffmpeg) p/ pydub e MP4, sem instalar nada."""
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.exists(exe):
+            os.environ["FFMPEG_BINARY"] = exe
+            try:
+                from pydub import AudioSegment as _AS
+                _AS.converter = exe
+                _AS.ffmpeg = exe
+            except Exception:
+                pass
+            return exe
+    except Exception:
+        pass
+    return "ffmpeg"
+
+FFMPEG_EXE = _setup_ffmpeg()
+
+def _resource(name: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / name
+
+# ---------------------------------------------------------------------------
+# Configuração
+# ---------------------------------------------------------------------------
+APP_NAME = "A Media Presenter TP — Auto"
+VERSION = "0.2"
+
+WHISPER_MODEL_SIZE = "small"   # base | small | medium | large-v3
+WHISPER_DEVICE = "cpu"
+WHISPER_COMPUTE = "int8"
+
+MAX_CHARS_PER_LINE = 48
+PAUSE_THRESHOLD_S = 0.55
+MIN_WORDS_PER_LINE = 2
+
+UPLOAD_DIR = Path(tempfile.gettempdir()) / "tp_auto_uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+VIDEO_DIR = UPLOAD_DIR / "videos"
+VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title=APP_NAME, version=VERSION)
+JOBS: dict[str, dict[str, Any]] = {}
+_model: WhisperModel | None = None
+_model_lock = threading.Lock()
+
+
+def get_model() -> WhisperModel:
+    global _model
+    with _model_lock:
+        if _model is None:
+            print(f"[TP] Carregando Whisper '{WHISPER_MODEL_SIZE}' ({WHISPER_DEVICE}/{WHISPER_COMPUTE})...")
+            _model = WhisperModel(
+                WHISPER_MODEL_SIZE,
+                device=WHISPER_DEVICE,
+                compute_type=WHISPER_COMPUTE,
+            )
+            print("[TP] Modelo pronto.")
+        return _model
+
+
+# ---------------------------------------------------------------------------
+# Transcrição + agrupamento
+# ---------------------------------------------------------------------------
+def transcribe_audio(path: str, language: str | None = None) -> dict:
+    model = get_model()
+    segments, info = model.transcribe(
+        path,
+        language=language,
+        word_timestamps=True,
+        vad_filter=True,
+        vad_parameters=dict(min_silence_duration_ms=300),
+        beam_size=5,
+    )
+
+    words: list[dict] = []
+    full_text_parts: list[str] = []
+
+    for seg in segments:
+        full_text_parts.append(seg.text.strip())
+        if seg.words:
+            for w in seg.words:
+                word = (w.word or "").strip()
+                if not word:
+                    continue
+                words.append({
+                    "word": word,
+                    "start": round(float(w.start), 3),
+                    "end": round(float(w.end), 3),
+                })
+
+    lines = group_words_into_lines(words)
+    return {
+        "text": " ".join(full_text_parts).strip(),
+        "language": info.language,
+        "language_probability": round(float(info.language_probability), 3),
+        "duration": round(float(info.duration), 3) if info.duration else None,
+        "words": words,
+        "lines": lines,
+    }
+
+
+def group_words_into_lines(
+    words: list[dict],
+    max_chars: int = MAX_CHARS_PER_LINE,
+    pause_s: float = PAUSE_THRESHOLD_S,
+) -> list[dict]:
+    if not words:
+        return []
+
+    lines: list[dict] = []
+    current: list[dict] = []
+    current_chars = 0
+
+    def flush():
+        nonlocal current, current_chars
+        if not current:
+            return
+        text = " ".join(w["word"] for w in current).strip()
+        text = " ".join(text.split())
+        if text:
+            lines.append({
+                "text": text,
+                "start": current[0]["start"],
+                "end": current[-1]["end"],
+                "words": list(current),
+            })
+        current = []
+        current_chars = 0
+
+    for w in words:
+        word = w["word"]
+        gap = (w["start"] - current[-1]["end"]) if current else 0.0
+
+        if current and gap >= pause_s:
+            flush()
+
+        tentative = current_chars + 1 + len(word)
+        if current and tentative > max_chars:
+            flush()
+
+        current.append(w)
+        current_chars = sum(len(x["word"]) for x in current) + max(0, len(current) - 1)
+
+        if word.endswith((".", "!", "?")) and len(current) >= MIN_WORDS_PER_LINE:
+            flush()
+
+    flush()
+
+    if len(lines) > 1:
+        merged: list[dict] = []
+        for ln in lines:
+            if (
+                merged
+                and len(ln["text"].split()) < MIN_WORDS_PER_LINE
+                and (len(merged[-1]["text"]) + 1 + len(ln["text"])) <= max_chars + 12
+            ):
+                prev = merged[-1]
+                prev["text"] = prev["text"] + " " + ln["text"]
+                prev["end"] = ln["end"]
+                prev["words"] = prev.get("words", []) + ln.get("words", [])
+            else:
+                merged.append(ln)
+        lines = merged
+
+    return lines
+
+
+def lines_to_srt(lines: list[dict], duration: float | None = None) -> str:
+    def ts(sec: float) -> str:
+        h = int(sec // 3600)
+        m = int((sec % 3600) // 60)
+        s = int(sec % 60)
+        ms = int(round((sec - int(sec)) * 1000))
+        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+    out = []
+    for n, ln in enumerate(lines, 1):
+        start = ln["start"]
+        end = ln.get("end")
+        if end is None or end <= start:
+            if n < len(lines):
+                end = lines[n]["start"]
+            else:
+                end = min((duration or start + 3), start + 4.0)
+        if end <= start:
+            end = start + 1.5
+        out.append(str(n))
+        out.append(f"{ts(start)} --> {ts(end)}")
+        out.append(ln["text"])
+        out.append("")
+    return "\n".join(out)
+
+
+def lines_to_vtt(lines: list[dict], duration: float | None = None) -> str:
+    def ts(sec: float) -> str:
+        h = int(sec // 3600)
+        m = int((sec % 3600) // 60)
+        s = int(sec % 60)
+        ms = int(round((sec - int(sec)) * 1000))
+        return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+
+    out = ["WEBVTT", ""]
+    for n, ln in enumerate(lines, 1):
+        start = ln["start"]
+        end = ln.get("end")
+        if end is None or end <= start:
+            if n < len(lines):
+                end = lines[n]["start"]
+            else:
+                end = min((duration or start + 3), start + 4.0)
+        if end <= start:
+            end = start + 1.5
+        out.append(f"{ts(start)} --> {ts(end)}")
+        out.append(ln["text"])
+        out.append("")
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Rotas API
+# ---------------------------------------------------------------------------
+@app.get("/logo.png")
+def logo():
+    path = _resource("a_media_presenter_tp_logo.png")
+    if not path.exists():
+        raise HTTPException(404, "Logo não encontrado")
+    return FileResponse(path, media_type="image/png")
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return HTML_PAGE
+
+
+@app.post("/api/upload")
+async def upload(
+    file: UploadFile = File(...),
+    language: str | None = Query(None),
+    max_chars: int = Query(48, ge=20, le=120),
+    pause_s: float = Query(0.55, ge=0.15, le=2.0),
+):
+    if not file.filename:
+        raise HTTPException(400, "Arquivo sem nome")
+
+    ext = Path(file.filename).suffix.lower()
+    if ext not in {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".webm"}:
+        raise HTTPException(400, f"Formato não suportado: {ext}")
+
+    job_id = str(uuid.uuid4())[:12]
+    save_path = UPLOAD_DIR / f"{job_id}{ext}"
+    content = await file.read()
+    if len(content) < 1000:
+        raise HTTPException(400, "Arquivo muito pequeno ou inválido")
+    save_path.write_bytes(content)
+
+    analyze_path = str(save_path)
+    if ext != ".wav":
+        try:
+            audio = AudioSegment.from_file(str(save_path))
+            wav_path = UPLOAD_DIR / f"{job_id}.wav"
+            audio.set_channels(1).set_frame_rate(16000).export(str(wav_path), format="wav")
+            analyze_path = str(wav_path)
+        except Exception as e:
+            print(f"[TP] Conversão pydub: {e}")
+
+    try:
+        result = transcribe_audio(analyze_path, language=language or None)
+        result["lines"] = group_words_into_lines(
+            result["words"], max_chars=max_chars, pause_s=pause_s
+        )
+    except Exception as e:
+        raise HTTPException(500, f"Falha na transcrição: {e}")
+
+    JOBS[job_id] = {
+        "audio_path": str(save_path),
+        "audio_ext": ext,
+        "result": result,
+        "filename": file.filename,
+        "max_chars": max_chars,
+        "pause_s": pause_s,
+    }
+
+    return {
+        "job_id": job_id,
+        "filename": file.filename,
+        "language": result["language"],
+        "language_probability": result["language_probability"],
+        "duration": result["duration"],
+        "line_count": len(result["lines"]),
+        "word_count": len(result["words"]),
+        "lines": result["lines"],
+        "words": result["words"],
+        "text": result["text"],
+    }
+
+
+@app.get("/api/audio/{job_id}")
+def get_audio(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job não encontrado")
+    path = job["audio_path"]
+    if not os.path.exists(path):
+        raise HTTPException(404, "Áudio não encontrado")
+    media = {
+        ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg",
+        ".flac": "audio/flac", ".m4a": "audio/mp4", ".aac": "audio/aac",
+        ".webm": "audio/webm",
+    }.get(job["audio_ext"], "application/octet-stream")
+    return FileResponse(path, media_type=media, filename=job["filename"])
+
+
+@app.get("/api/job/{job_id}")
+def get_job(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job não encontrado")
+    r = job["result"]
+    return {
+        "job_id": job_id,
+        "filename": job["filename"],
+        "language": r["language"],
+        "duration": r["duration"],
+        "lines": r["lines"],
+        "words": r["words"],
+        "text": r["text"],
+    }
+
+
+@app.put("/api/job/{job_id}/lines")
+async def update_lines(job_id: str, payload: dict):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job não encontrado")
+    lines = payload.get("lines")
+    if not isinstance(lines, list):
+        raise HTTPException(400, "lines deve ser uma lista")
+    clean = []
+    for ln in lines:
+        if not isinstance(ln, dict) or "text" not in ln:
+            continue
+        clean.append({
+            "text": str(ln["text"]).strip(),
+            "start": round(float(ln.get("start", 0)), 3),
+            "end": round(float(ln.get("end", ln.get("start", 0) + 1.5)), 3),
+            "words": ln.get("words", []),
+        })
+    job["result"]["lines"] = clean
+    job["result"]["text"] = " ".join(l["text"] for l in clean)
+    return {"ok": True, "line_count": len(clean)}
+
+
+@app.post("/api/job/{job_id}/regroup")
+async def regroup(job_id: str, payload: dict | None = None):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job não encontrado")
+    payload = payload or {}
+    max_chars = int(payload.get("max_chars", job.get("max_chars", 48)))
+    pause_s = float(payload.get("pause_s", job.get("pause_s", 0.55)))
+    words = job["result"].get("words") or []
+    lines = group_words_into_lines(words, max_chars=max_chars, pause_s=pause_s)
+    job["result"]["lines"] = lines
+    job["max_chars"] = max_chars
+    job["pause_s"] = pause_s
+    return {"ok": True, "lines": lines, "line_count": len(lines)}
+
+
+@app.post("/api/job/{job_id}/offset")
+async def apply_offset(job_id: str, payload: dict):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job não encontrado")
+    delta = float(payload.get("delta", 0))
+    for ln in job["result"]["lines"]:
+        ln["start"] = max(0.0, round(ln["start"] + delta, 3))
+        ln["end"] = max(ln["start"] + 0.1, round(ln.get("end", ln["start"] + 1) + delta, 3))
+        for w in ln.get("words") or []:
+            w["start"] = max(0.0, round(w["start"] + delta, 3))
+            w["end"] = max(w["start"] + 0.05, round(w["end"] + delta, 3))
+    for w in job["result"].get("words") or []:
+        w["start"] = max(0.0, round(w["start"] + delta, 3))
+        w["end"] = max(w["start"] + 0.05, round(w["end"] + delta, 3))
+    return {"ok": True, "lines": job["result"]["lines"]}
+
+
+@app.get("/api/export/{job_id}/srt")
+def export_srt(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job não encontrado")
+    r = job["result"]
+    body = lines_to_srt(r["lines"], r.get("duration"))
+    return Response(
+        content=body,
+        media_type="application/x-subrip",
+        headers={"Content-Disposition": f'attachment; filename="{Path(job["filename"]).stem}.srt"'},
+    )
+
+
+@app.get("/api/export/{job_id}/vtt")
+def export_vtt(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job não encontrado")
+    r = job["result"]
+    body = lines_to_vtt(r["lines"], r.get("duration"))
+    return Response(
+        content=body,
+        media_type="text/vtt",
+        headers={"Content-Disposition": f'attachment; filename="{Path(job["filename"]).stem}.vtt"'},
+    )
+
+
+@app.get("/api/export/{job_id}/txt")
+def export_txt(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job não encontrado")
+    text = job["result"].get("text") or "\n".join(l["text"] for l in job["result"]["lines"])
+    return Response(
+        content=text,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{Path(job["filename"]).stem}.txt"'},
+    )
+
+
+@app.get("/api/export/{job_id}/json")
+def export_json(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job não encontrado")
+    data = {
+        "version": VERSION,
+        "filename": job["filename"],
+        "language": job["result"].get("language"),
+        "duration": job["result"].get("duration"),
+        "lines": job["result"]["lines"],
+        "words": job["result"].get("words"),
+        "text": job["result"].get("text"),
+    }
+    body = json.dumps(data, ensure_ascii=False, indent=2)
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{Path(job["filename"]).stem}.tpproj.json"'},
+    )
+
+
+@app.post("/api/job/{job_id}/video")
+async def generate_video(job_id: str, payload: dict | None = None):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job não encontrado")
+
+    payload = payload or {}
+    width = int(payload.get("width", 1280))
+    height = int(payload.get("height", 720))
+    fps = int(payload.get("fps", 15))
+
+    r = job["result"]
+    lines = r["lines"]
+    duration = float(r.get("duration") or 30)
+    if not lines:
+        raise HTTPException(400, "Sem linhas para renderizar")
+
+    out_path = VIDEO_DIR / f"{job_id}.mp4"
+    tmpdir = Path(tempfile.mkdtemp(prefix="tpvid_"))
+
+    try:
+        font_large = font_med = None
+        for bold, regular in [
+            ("C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/arial.ttf"),
+            ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf"),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ]:
+            try:
+                font_large = ImageFont.truetype(bold, 48)
+                font_med = ImageFont.truetype(regular, 32)
+                break
+            except Exception:
+                continue
+        if font_large is None:
+            try:
+                font_large = ImageFont.load_default(size=48)
+                font_med = ImageFont.load_default(size=32)
+            except Exception:
+                font_large = font_med = ImageFont.load_default()
+
+        total_frames = int(duration * fps) + 1
+        pattern = str(tmpdir / "f_%06d.png")
+
+        for f in range(total_frames):
+            t = f / fps
+            img = Image.new("RGB", (width, height), (10, 12, 18))
+            draw = ImageDraw.Draw(img)
+
+            cur = 0
+            for i, ln in enumerate(lines):
+                if ln["start"] <= t:
+                    cur = i
+                else:
+                    break
+
+            for i in range(max(0, cur - 2), min(len(lines), cur + 3)):
+                ln = lines[i]
+                y = height // 2 + (i - cur) * 70 - 20
+                if i == cur:
+                    color = (63, 185, 80)
+                    fnt = font_large
+                    draw.rectangle([30, y - 8, width - 30, y + 55], fill=(25, 40, 30))
+                else:
+                    color = (140, 150, 160)
+                    fnt = font_med
+                text = ln["text"]
+                bbox = draw.textbbox((0, 0), text, font=fnt)
+                tw = bbox[2] - bbox[0]
+                x = max(20, (width - tw) // 2)
+                draw.text((x, y), text, font=fnt, fill=color)
+
+            bar_w = int((t / max(0.1, duration)) * (width - 60))
+            draw.rectangle([30, height - 28, width - 30, height - 16], fill=(40, 45, 55))
+            draw.rectangle([30, height - 28, 30 + max(0, bar_w), height - 16], fill=(35, 134, 54))
+
+            img.save(pattern % f)
+
+        cmd = [
+            FFMPEG_EXE, "-y",
+            "-framerate", str(fps),
+            "-i", pattern,
+            "-i", job["audio_path"],
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k",
+            "-shortest", "-movflags", "+faststart",
+            str(out_path),
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        return {
+            "ok": True,
+            "url": f"/api/video/{job_id}",
+            "filename": f"{Path(job['filename']).stem}_tp.mp4",
+        }
+    except Exception as e:
+        raise HTTPException(500, f"Falha ao gerar vídeo: {e}")
+    finally:
+        for p in tmpdir.glob("*.png"):
+            try:
+                p.unlink()
+            except Exception:
+                pass
+        try:
+            tmpdir.rmdir()
+        except Exception:
+            pass
+
+
+@app.get("/api/video/{job_id}")
+def get_video(job_id: str):
+    path = VIDEO_DIR / f"{job_id}.mp4"
+    if not path.exists():
+        raise HTTPException(404, "Vídeo ainda não gerado")
+    job = JOBS.get(job_id)
+    name = f"{Path(job['filename']).stem}_tp.mp4" if job else f"{job_id}.mp4"
+    return FileResponse(path, media_type="video/mp4", filename=name)
+
+
+# ---------------------------------------------------------------------------
+# Interface HTML
+# ---------------------------------------------------------------------------
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>A Media Presenter TP — Auto</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --border: #30363d; --text: #e6edf3;
+    --dim: #8b949e; --accent: #238636; --accent2: #2ea043; --current: #3fb950;
+    --highlight: #58a6ff; --arrow: #f0883e; --danger: #da3633; --word: #d2a8ff;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: var(--bg); color: var(--text); min-height: 100vh;
+    display: flex; flex-direction: column;
+  }
+  header {
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 10px 18px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 1.05rem; color: var(--highlight); font-weight: 700; }
+  header .sub { color: var(--dim); font-size: 0.78rem; }
+  .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+  button, .btn, label.btn {
+    background: #21262d; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 11px; font-size: 0.82rem; cursor: pointer;
+    transition: background .12s, border-color .12s; white-space: nowrap;
+  }
+  button:hover, .btn:hover, label.btn:hover { background: #30363d; border-color: #8b949e; }
+  button.primary, label.btn.primary { background: var(--accent); border-color: var(--accent); font-weight: 600; }
+  button.primary:hover, label.btn.primary:hover { background: var(--accent2); }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  #fileInput { display: none; }
+  select, input[type="number"] {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 4px; padding: 4px 6px; font-size: 0.8rem;
+  }
+  .status {
+    padding: 6px 18px; background: var(--panel); border-bottom: 1px solid var(--border);
+    font-size: 0.8rem; color: var(--dim);
+  }
+  .status strong { color: var(--text); }
+  main { flex: 1; display: flex; flex-direction: column; position: relative; overflow: hidden; }
+  .toolbar {
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 8px 18px; display: none; flex-wrap: wrap; gap: 8px; align-items: center;
+  }
+  .toolbar.visible { display: flex; }
+  .toolbar .group {
+    display: flex; align-items: center; gap: 4px;
+    padding-right: 10px; border-right: 1px solid var(--border);
+  }
+  .toolbar .group:last-child { border-right: none; }
+  .toolbar label { font-size: 0.75rem; color: var(--dim); }
+  .player {
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 10px 18px; display: none; align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+  .player.visible { display: flex; }
+  .player audio { display: none; }
+  .time { font-family: Consolas, monospace; font-size: 0.9rem; min-width: 130px; }
+  .seek { flex: 1; min-width: 100px; accent-color: var(--accent); }
+  .speed-label { font-size: 0.75rem; color: var(--dim); }
+  .tp-wrap {
+    flex: 1; display: none; position: relative; overflow: hidden; background: #05070a;
+  }
+  .tp-wrap.visible { display: flex; }
+  .arrow-col {
+    width: 52px; display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0; z-index: 2;
+    background: linear-gradient(90deg, #0a0e14, transparent);
+  }
+  .arrow {
+    font-size: 1.8rem; color: var(--arrow); opacity: 0;
+    transition: opacity .2s; text-shadow: 0 0 10px rgba(240,136,62,.45);
+  }
+  .arrow.visible { opacity: 1; }
+  .tp-scroll {
+    flex: 1; overflow: hidden; position: relative;
+    mask-image: linear-gradient(to bottom, transparent 0%, black 15%, black 85%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 15%, black 85%, transparent 100%);
+  }
+  .tp-content {
+    position: absolute; left: 0; right: 24px; top: 0;
+    padding: 42vh 16px; transition: transform 0.1s linear; will-change: transform;
+  }
+  .line {
+    font-size: 1.7rem; line-height: 1.5; padding: 8px 14px; margin: 3px 0;
+    border-radius: 8px; color: var(--dim);
+    transition: color .15s, background .15s, transform .15s, font-size .15s;
+    text-align: center; cursor: default;
+  }
+  .line.near { color: #c9d1d9; font-size: 1.8rem; }
+  .line.current {
+    color: var(--current); background: rgba(63,185,80,.12);
+    font-size: 2.05rem; font-weight: 600;
+  }
+  .line.past { color: #484f58; }
+  .line .kw { color: inherit; }
+  .line .kw.on { color: var(--word); font-weight: 700; }
+  .edit-panel {
+    display: none; width: 340px; background: var(--panel);
+    border-left: 1px solid var(--border); flex-direction: column;
+    overflow: hidden; flex-shrink: 0;
+  }
+  .edit-panel.visible { display: flex; }
+  .edit-panel h3 {
+    padding: 10px 14px; font-size: 0.9rem; border-bottom: 1px solid var(--border);
+    color: var(--highlight);
+  }
+  .edit-list { flex: 1; overflow-y: auto; padding: 8px; }
+  .edit-row {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    padding: 8px; margin-bottom: 6px; font-size: 0.8rem;
+  }
+  .edit-row.active { border-color: var(--current); }
+  .edit-row input[type="text"] {
+    width: 100%; background: #0d1117; color: var(--text);
+    border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; margin-top: 4px;
+  }
+  .edit-row .times { display: flex; gap: 6px; margin-top: 4px; align-items: center; }
+  .edit-row .times input { width: 70px; }
+  .edit-actions { padding: 8px; border-top: 1px solid var(--border); display: flex; gap: 6px; flex-wrap: wrap; }
+  .empty {
+    flex: 1; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 14px; color: var(--dim); padding: 40px; text-align: center;
+  }
+  .empty h2 { color: var(--text); font-weight: 600; }
+  .spinner {
+    width: 40px; height: 40px; border: 3px solid var(--border);
+    border-top-color: var(--highlight); border-radius: 50%;
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .hint { font-size: 0.88rem; max-width: 460px; line-height: 1.5; }
+  .features {
+    text-align: left; font-size: 0.82rem; color: var(--dim);
+    max-width: 480px; line-height: 1.6; margin-top: 8px;
+  }
+  .features li { margin: 2px 0; }
+  body.fs header, body.fs .status, body.fs .toolbar, body.fs .player, body.fs .edit-panel { display: none !important; }
+  body.fs .line { font-size: 2.3rem; }
+  body.fs .line.current { font-size: 2.7rem; }
+  body.fs .line.near { font-size: 2.4rem; }
+  .modal-bg {
+    display: none; position: fixed; inset: 0; background: rgba(0,0,0,.65);
+    z-index: 100; align-items: center; justify-content: center;
+  }
+  .modal-bg.show { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 20px; max-width: 420px; width: 90%;
+  }
+  .modal h3 { margin-bottom: 12px; color: var(--highlight); }
+  .modal p { font-size: 0.88rem; color: var(--dim); margin-bottom: 12px; line-height: 1.45; }
+  .modal .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+</style>
+</head>
+<body>
+<header>
+  <img src="/logo.png" alt="A Media Presenter TP" style="height:44px;width:auto" />
+  <div>
+    <h1>A Media Presenter TP — Auto</h1>
+    <div class="sub">MP3 → transcrição + teleprompter · v0.2</div>
+  </div>
+  <div class="controls">
+    <label class="btn primary" for="fileInput">Carregar áudio</label>
+    <input type="file" id="fileInput" accept="audio/*,.mp3,.wav,.ogg,.flac,.m4a,.aac" />
+    <select id="langSelect" title="Idioma">
+      <option value="">Idioma: Auto</option>
+      <option value="pt">Português</option>
+      <option value="en">English</option>
+      <option value="es">Español</option>
+      <option value="fr">Français</option>
+      <option value="it">Italiano</option>
+      <option value="de">Deutsch</option>
+    </select>
+    <button id="btnPlay" disabled>Play</button>
+    <button id="btnStop" disabled>Stop</button>
+    <button id="btnFs" disabled title="Telão">Telao</button>
+    <button id="btnEdit" disabled title="Editar linhas">Editar</button>
+    <button id="btnHelp" title="Atalhos">Ajuda</button>
+  </div>
+</header>
+
+<div class="status" id="status">Pronto. Carregue um MP3 (ou WAV, OGG, FLAC…).</div>
+
+<div class="toolbar" id="toolbar">
+  <div class="group">
+    <label>Fonte</label>
+    <button id="btnFontMinus" title="Diminuir fonte">A-</button>
+    <button id="btnFontPlus" title="Aumentar fonte">A+</button>
+  </div>
+  <div class="group">
+    <button id="btnMirror" title="Espelhar texto">Espelho</button>
+    <button id="btnKaraoke" title="Destacar palavra a palavra">Karaoke</button>
+  </div>
+  <div class="group">
+    <label>Offset</label>
+    <button id="btnOffM05" title="-0.5s">-0.5s</button>
+    <button id="btnOffM01" title="-0.1s">-0.1s</button>
+    <button id="btnOffP01" title="+0.1s">+0.1s</button>
+    <button id="btnOffP05" title="+0.5s">+0.5s</button>
+  </div>
+  <div class="group">
+    <label>Linhas</label>
+    <input type="number" id="maxChars" value="48" min="20" max="120" style="width:52px" title="Máx. caracteres" />
+    <input type="number" id="pauseS" value="0.55" min="0.15" max="2" step="0.05" style="width:56px" title="Pausa (s)" />
+    <button id="btnRegroup" title="Reagrupar linhas">Reagrupar</button>
+  </div>
+  <div class="group">
+    <button id="btnExportSrt">SRT</button>
+    <button id="btnExportVtt">VTT</button>
+    <button id="btnExportTxt">TXT</button>
+    <button id="btnExportJson">JSON</button>
+    <button id="btnVideo" title="Gerar MP4 (pode demorar)">MP4</button>
+  </div>
+</div>
+
+<main>
+  <div class="player" id="playerBar">
+    <audio id="audio"></audio>
+    <span class="time" id="timeLabel">00:00.0 / 00:00.0</span>
+    <input type="range" class="seek" id="seek" min="0" max="1000" value="0" step="1" />
+    <span class="speed-label">Vel.</span>
+    <select id="speedSelect" title="Velocidade">
+      <option value="0.5">0.5x</option>
+      <option value="0.75">0.75x</option>
+      <option value="1" selected>1x</option>
+      <option value="1.25">1.25x</option>
+      <option value="1.5">1.5x</option>
+    </select>
+  </div>
+
+  <div style="flex:1;display:flex;overflow:hidden;position:relative">
+    <div class="tp-wrap" id="tpWrap">
+      <div class="arrow-col"><div class="arrow" id="arrow">&#9654;</div></div>
+      <div class="tp-scroll" id="tpScroll">
+        <div class="tp-content" id="tpContent"></div>
+      </div>
+    </div>
+
+    <div class="edit-panel" id="editPanel">
+      <h3>Editar linhas</h3>
+      <div class="edit-list" id="editList"></div>
+      <div class="edit-actions">
+        <button id="btnSaveEdit" class="primary">Salvar</button>
+        <button id="btnCancelEdit">Fechar</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="empty" id="emptyState">
+    <h2>Teleprompter automático</h2>
+    <p class="hint">
+      Envie só o arquivo de áudio. O programa transcreve, organiza em linhas
+      e sincroniza a rolagem com a música. A seta indica o trecho cantado.
+    </p>
+    <ul class="features">
+      <li>Transcrição automática (Whisper)</li>
+      <li>Seta lateral + destaque de linha</li>
+      <li>Modo karaoke (palavra a palavra)</li>
+      <li>Edição manual de texto e tempos</li>
+      <li>Offset, velocidade, espelho, fonte</li>
+      <li>Exportar SRT / VTT / TXT / JSON</li>
+      <li>Gerar vídeo MP4</li>
+      <li>Modo Telão (fullscreen)</li>
+    </ul>
+  </div>
+
+  <div class="empty" id="loadingState" style="display:none">
+    <div class="spinner"></div>
+    <h2>Transcrevendo…</h2>
+    <p class="hint">Pode levar de 30s a alguns minutos conforme o tamanho da música e o modelo.</p>
+  </div>
+</main>
+
+<div class="modal-bg" id="helpModal">
+  <div class="modal">
+    <h3>Atalhos e ferramentas</h3>
+    <p>
+      <strong>Espaço</strong> — Play / Pause<br/>
+      <strong>Setas</strong> — -2s / +2s<br/>
+      <strong>F</strong> — Telão<br/>
+      <strong>Esc</strong> — Sair do telão<br/>
+      <strong>+ / -</strong> — Fonte maior / menor<br/>
+      <strong>M</strong> — Espelho<br/>
+      <strong>K</strong> — Karaoke on/off<br/>
+      <strong>E</strong> — Painel de edição
+    </p>
+    <p>
+      <strong>Offset</strong> desloca todos os tempos.<br/>
+      <strong>Reagrupar</strong> refaz as linhas com novos limites.<br/>
+      <strong>SRT/VTT</strong> para editores e outros teleprompters.<br/>
+      <strong>MP4</strong> gera vídeo com texto sincronizado (demora).
+    </p>
+    <div class="row"><button id="btnCloseHelp" class="primary">Fechar</button></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const $ = (s) => document.querySelector(s);
+  const fileInput = $("#fileInput");
+  const statusEl = $("#status");
+  const emptyState = $("#emptyState");
+  const loadingState = $("#loadingState");
+  const tpWrap = $("#tpWrap");
+  const playerBar = $("#playerBar");
+  const toolbar = $("#toolbar");
+  const audio = $("#audio");
+  const seek = $("#seek");
+  const timeLabel = $("#timeLabel");
+  const tpContent = $("#tpContent");
+  const arrow = $("#arrow");
+  const btnPlay = $("#btnPlay");
+  const btnStop = $("#btnStop");
+  const btnFs = $("#btnFs");
+  const btnEdit = $("#btnEdit");
+  const langSelect = $("#langSelect");
+  const speedSelect = $("#speedSelect");
+  const editPanel = $("#editPanel");
+  const editList = $("#editList");
+
+  let lines = [];
+  let jobId = null;
+  let duration = 0;
+  let currentIdx = -1;
+  let isSeeking = false;
+  let karaoke = false;
+  let mirror = false;
+  let fontScale = 1;
+  let editMode = false;
+  let animId = null;
+
+  function setStatus(msg, isError) {
+    statusEl.innerHTML = msg;
+    statusEl.style.color = isError ? "#f85149" : "";
+  }
+  function fmt(t) {
+    if (!isFinite(t) || t < 0) return "00:00.0";
+    const m = Math.floor(t / 60);
+    const s = t % 60;
+    return String(m).padStart(2, "0") + ":" + s.toFixed(1).padStart(4, "0");
+  }
+  function showLoading(show) {
+    loadingState.style.display = show ? "flex" : "none";
+    emptyState.style.display = show ? "none" : (jobId ? "none" : "flex");
+    if (show) {
+      tpWrap.classList.remove("visible");
+      playerBar.classList.remove("visible");
+      toolbar.classList.remove("visible");
+    }
+  }
+  function enableUI(on) {
+    [btnPlay, btnStop, btnFs, btnEdit].forEach(b => b.disabled = !on);
+  }
+
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files[0];
+    if (!file) return;
+    showLoading(true);
+    setStatus("Enviando e transcrevendo <strong>" + file.name + "</strong>…");
+    enableUI(false);
+    const fd = new FormData();
+    fd.append("file", file);
+    const lang = langSelect.value;
+    const maxChars = $("#maxChars").value || 48;
+    const pauseS = $("#pauseS").value || 0.55;
+    let url = "/api/upload?max_chars=" + maxChars + "&pause_s=" + pauseS;
+    if (lang) url += "&language=" + encodeURIComponent(lang);
+    try {
+      const res = await fetch(url, { method: "POST", body: fd });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || res.statusText);
+      }
+      const data = await res.json();
+      jobId = data.job_id;
+      lines = data.lines || [];
+      duration = data.duration || 0;
+      audio.src = "/api/audio/" + jobId;
+      audio.load();
+      seek.max = Math.max(1, Math.floor(duration * 10));
+      seek.value = 0;
+      renderLines();
+      showLoading(false);
+      tpWrap.classList.add("visible");
+      playerBar.classList.add("visible");
+      toolbar.classList.add("visible");
+      emptyState.style.display = "none";
+      enableUI(true);
+      setStatus(
+        "Pronto — <strong>" + data.filename + "</strong> · " +
+        lines.length + " linhas · " + (data.word_count || 0) + " palavras · " +
+        "idioma: " + (data.language || "?") +
+        " (" + Math.round((data.language_probability || 0) * 100) + "%) · " +
+        fmt(duration)
+      );
+    } catch (e) {
+      showLoading(false);
+      emptyState.style.display = "flex";
+      setStatus("Erro: " + e.message, true);
+    } finally {
+      fileInput.value = "";
+    }
+  });
+
+  function renderLines() {
+    tpContent.innerHTML = "";
+    lines.forEach((ln, i) => {
+      const div = document.createElement("div");
+      div.className = "line";
+      div.dataset.idx = i;
+      if (karaoke && ln.words && ln.words.length) {
+        div.innerHTML = ln.words.map((w) =>
+          '<span class="kw" data-ws="' + w.start + '" data-we="' + w.end + '">' +
+          escapeHtml(w.word) + "</span>"
+        ).join(" ");
+      } else {
+        div.textContent = ln.text;
+      }
+      tpContent.appendChild(div);
+    });
+    applyFontScale();
+    updateHighlight(audio.currentTime || 0);
+  }
+  function escapeHtml(s) {
+    return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  }
+  function applyFontScale() {
+    tpContent.style.fontSize = fontScale + "em";
+  }
+
+  function updateHighlight(t) {
+    if (!lines.length) return;
+    let idx = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].start <= t) idx = i;
+      else break;
+    }
+    const els = tpContent.querySelectorAll(".line");
+    els.forEach((el, i) => {
+      el.classList.remove("current", "near", "past");
+      if (i === idx) el.classList.add("current");
+      else if (Math.abs(i - idx) === 1) el.classList.add("near");
+      else if (i < idx) el.classList.add("past");
+      if (karaoke) {
+        el.querySelectorAll(".kw").forEach(sp => {
+          const ws = parseFloat(sp.dataset.ws);
+          const we = parseFloat(sp.dataset.we);
+          sp.classList.toggle("on", t >= ws && t < we + 0.05);
+        });
+      }
+    });
+    arrow.classList.toggle("visible", lines.length > 0);
+    const cur = els[idx];
+    if (cur) {
+      const wrapH = $("#tpScroll").clientHeight;
+      const targetY = cur.offsetTop - wrapH / 2 + cur.offsetHeight / 2;
+      if (mirror) {
+        tpContent.style.transform = "scaleX(-1) translateY(" + (-targetY) + "px)";
+        tpContent.querySelectorAll(".line").forEach(l => { l.style.transform = "scaleX(-1)"; });
+      } else {
+        tpContent.style.transform = "translateY(" + (-targetY) + "px)";
+        tpContent.querySelectorAll(".line").forEach(l => { l.style.transform = ""; });
+      }
+    }
+    currentIdx = idx;
+  }
+
+  function tick() {
+    if (!audio || audio.paused) { animId = null; return; }
+    const t = audio.currentTime;
+    if (!isSeeking) seek.value = Math.floor(t * 10);
+    timeLabel.textContent = fmt(t) + " / " + fmt(duration || audio.duration || 0);
+    updateHighlight(t);
+    animId = requestAnimationFrame(tick);
+  }
+
+  btnPlay.addEventListener("click", () => {
+    if (audio.paused) {
+      audio.play();
+      btnPlay.textContent = "Pause";
+      if (!animId) animId = requestAnimationFrame(tick);
+    } else {
+      audio.pause();
+      btnPlay.textContent = "Play";
+    }
+  });
+  btnStop.addEventListener("click", () => {
+    audio.pause();
+    audio.currentTime = 0;
+    btnPlay.textContent = "Play";
+    seek.value = 0;
+    timeLabel.textContent = "00:00.0 / " + fmt(duration);
+    updateHighlight(0);
+  });
+  seek.addEventListener("input", () => {
+    isSeeking = true;
+    const t = seek.value / 10;
+    timeLabel.textContent = fmt(t) + " / " + fmt(duration);
+    updateHighlight(t);
+  });
+  seek.addEventListener("change", () => {
+    audio.currentTime = seek.value / 10;
+    isSeeking = false;
+    if (!audio.paused && !animId) animId = requestAnimationFrame(tick);
+  });
+  speedSelect.addEventListener("change", () => {
+    audio.playbackRate = parseFloat(speedSelect.value) || 1;
+  });
+  audio.addEventListener("ended", () => { btnPlay.textContent = "Play"; });
+
+  btnFs.addEventListener("click", toggleFs);
+  function toggleFs() {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen().catch(() => {});
+      document.body.classList.add("fs");
+    } else {
+      document.exitFullscreen();
+      document.body.classList.remove("fs");
+    }
+  }
+  document.addEventListener("fullscreenchange", () => {
+    if (!document.fullscreenElement) document.body.classList.remove("fs");
+  });
+
+  $("#btnFontPlus").addEventListener("click", () => { fontScale = Math.min(1.8, fontScale + 0.1); applyFontScale(); });
+  $("#btnFontMinus").addEventListener("click", () => { fontScale = Math.max(0.6, fontScale - 0.1); applyFontScale(); });
+  $("#btnMirror").addEventListener("click", () => {
+    mirror = !mirror;
+    $("#btnMirror").style.borderColor = mirror ? "var(--arrow)" : "";
+    updateHighlight(audio.currentTime || 0);
+  });
+  $("#btnKaraoke").addEventListener("click", () => {
+    karaoke = !karaoke;
+    $("#btnKaraoke").style.borderColor = karaoke ? "var(--word)" : "";
+    renderLines();
+  });
+
+  async function applyOffset(delta) {
+    if (!jobId) return;
+    const res = await fetch("/api/job/" + jobId + "/offset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delta }),
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    lines = data.lines;
+    renderLines();
+    setStatus("Offset " + (delta > 0 ? "+" : "") + delta + "s aplicado.");
+  }
+  $("#btnOffM05").addEventListener("click", () => applyOffset(-0.5));
+  $("#btnOffM01").addEventListener("click", () => applyOffset(-0.1));
+  $("#btnOffP01").addEventListener("click", () => applyOffset(0.1));
+  $("#btnOffP05").addEventListener("click", () => applyOffset(0.5));
+
+  $("#btnRegroup").addEventListener("click", async () => {
+    if (!jobId) return;
+    const max_chars = parseInt($("#maxChars").value) || 48;
+    const pause_s = parseFloat($("#pauseS").value) || 0.55;
+    setStatus("Reagrupando linhas…");
+    const res = await fetch("/api/job/" + jobId + "/regroup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ max_chars, pause_s }),
+    });
+    if (!res.ok) { setStatus("Falha ao reagrupar", true); return; }
+    const data = await res.json();
+    lines = data.lines;
+    renderLines();
+    setStatus("Reagrupado: " + data.line_count + " linhas.");
+  });
+
+  function download(url) {
+    if (!jobId) return;
+    const a = document.createElement("a");
+    a.href = url; a.download = ""; a.click();
+  }
+  $("#btnExportSrt").addEventListener("click", () => download("/api/export/" + jobId + "/srt"));
+  $("#btnExportVtt").addEventListener("click", () => download("/api/export/" + jobId + "/vtt"));
+  $("#btnExportTxt").addEventListener("click", () => download("/api/export/" + jobId + "/txt"));
+  $("#btnExportJson").addEventListener("click", () => download("/api/export/" + jobId + "/json"));
+
+  $("#btnVideo").addEventListener("click", async () => {
+    if (!jobId) return;
+    setStatus("Gerando MP4… isso pode demorar alguns minutos.");
+    $("#btnVideo").disabled = true;
+    try {
+      const res = await fetch("/api/job/" + jobId + "/video", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ width: 1280, height: 720, fps: 15 }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "Falha");
+      }
+      const data = await res.json();
+      setStatus('Vídeo pronto — <a href="' + data.url + '" download style="color:var(--highlight)">baixar MP4</a>');
+    } catch (e) {
+      setStatus("Erro no vídeo: " + e.message, true);
+    } finally {
+      $("#btnVideo").disabled = false;
+    }
+  });
+
+  btnEdit.addEventListener("click", () => {
+    editMode = !editMode;
+    editPanel.classList.toggle("visible", editMode);
+    if (editMode) buildEditList();
+  });
+  $("#btnCancelEdit").addEventListener("click", () => {
+    editMode = false;
+    editPanel.classList.remove("visible");
+  });
+
+  function buildEditList() {
+    editList.innerHTML = "";
+    lines.forEach((ln, i) => {
+      const row = document.createElement("div");
+      row.className = "edit-row" + (i === currentIdx ? " active" : "");
+      row.innerHTML =
+        "<div>#" + (i + 1) + "</div>" +
+        '<input type="text" data-i="' + i + '" data-f="text" value="' + escapeAttr(ln.text) + '" />' +
+        '<div class="times">' +
+        '  <label>in</label><input type="number" step="0.1" data-i="' + i + '" data-f="start" value="' + ln.start + '" />' +
+        '  <label>out</label><input type="number" step="0.1" data-i="' + i + '" data-f="end" value="' + (ln.end || "") + '" />' +
+        "</div>";
+      editList.appendChild(row);
+    });
+  }
+  function escapeAttr(s) {
+    return String(s).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;");
+  }
+
+  $("#btnSaveEdit").addEventListener("click", async () => {
+    if (!jobId) return;
+    const inputs = editList.querySelectorAll("input");
+    const map = {};
+    inputs.forEach(inp => {
+      const i = parseInt(inp.dataset.i);
+      const f = inp.dataset.f;
+      if (!map[i]) map[i] = Object.assign({}, lines[i]);
+      if (f === "text") map[i].text = inp.value;
+      else map[i][f] = parseFloat(inp.value) || 0;
+    });
+    const newLines = Object.keys(map).sort((a,b)=>a-b).map(k => map[k]);
+    const res = await fetch("/api/job/" + jobId + "/lines", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lines: newLines }),
+    });
+    if (!res.ok) { setStatus("Falha ao salvar edição", true); return; }
+    lines = newLines;
+    renderLines();
+    setStatus("Linhas atualizadas (" + lines.length + ").");
+  });
+
+  $("#btnHelp").addEventListener("click", () => $("#helpModal").classList.add("show"));
+  $("#btnCloseHelp").addEventListener("click", () => $("#helpModal").classList.remove("show"));
+  $("#helpModal").addEventListener("click", (e) => {
+    if (e.target.id === "helpModal") $("#helpModal").classList.remove("show");
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA") return;
+    if (e.code === "Space") { e.preventDefault(); btnPlay.click(); }
+    else if (e.code === "ArrowRight") { audio.currentTime = Math.min(duration || audio.duration || 0, audio.currentTime + 2); updateHighlight(audio.currentTime); }
+    else if (e.code === "ArrowLeft") { audio.currentTime = Math.max(0, audio.currentTime - 2); updateHighlight(audio.currentTime); }
+    else if (e.code === "Escape" && document.fullscreenElement) { document.exitFullscreen(); }
+    else if (e.key === "f" || e.key === "F") { e.preventDefault(); toggleFs(); }
+    else if (e.key === "+" || e.key === "=") { fontScale = Math.min(1.8, fontScale + 0.1); applyFontScale(); }
+    else if (e.key === "-") { fontScale = Math.max(0.6, fontScale - 0.1); applyFontScale(); }
+    else if (e.key === "m" || e.key === "M") { $("#btnMirror").click(); }
+    else if (e.key === "k" || e.key === "K") { $("#btnKaraoke").click(); }
+    else if (e.key === "e" || e.key === "E") { btnEdit.click(); }
+  });
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def _free_port(start: int = 8765) -> int:
+    for port in range(start, start + 20):
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+if __name__ == "__main__":
+    import uvicorn
+    port = _free_port(8765)
+    url = f"http://127.0.0.1:{port}"
+    print(f"\n{APP_NAME} v{VERSION}")
+    print(f"Abrindo no navegador: {url}")
+    print("Feche esta janela para encerrar o programa.\n")
+    threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
