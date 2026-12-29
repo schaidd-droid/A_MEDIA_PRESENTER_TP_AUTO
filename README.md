@@ -6,6 +6,14 @@ sincronizado com a música — seta lateral, destaque de linha, karaoke palavra 
 palavra, edição manual, offset, espelho, fonte, exportar SRT/VTT/TXT/JSON,
 gerar MP4 e modo Telão (fullscreen).
 
+## Exportar MP4
+
+Botão **🎬 Gerar MP4 1080p**: cria vídeo **1920×1080, 30 fps, H.264 + AAC**
+com o **áudio original** e a letra rolando sincronizada (linha atual destacada,
+karaoke palavra a palavra, seta lateral e barra de progresso). Mostra o
+progresso em % e, ao terminar, baixa o arquivo `nome-da-musica_tp.mp4`
+automaticamente — pronto para usar como vídeo depois (telão, YouTube, etc.).
+
 ## Executável (Windows / Mac)
 
 Baixe o build em **Actions → Artifacts** do repositório, extraia e abra o

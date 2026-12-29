@@ -13,7 +13,7 @@ Funcionalidades:
   • Offset global, velocidade de reprodução
   • Espelho, tamanho da fonte
   • Exportar SRT, VTT, TXT, JSON (projeto)
-  • Gerar vídeo MP4 simples
+  • Gerar vídeo MP4 1920x1080 (H.264/AAC) com áudio original e letra sincronizada
   • Seek, atalhos de teclado
   • Modo Telão (fullscreen)
 """
@@ -83,6 +83,8 @@ VIDEO_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title=APP_NAME, version=VERSION)
 JOBS: dict[str, dict[str, Any]] = {}
+VIDEO_JOBS: dict[str, dict[str, Any]] = {}
+_video_lock = threading.Lock()
 _model: WhisperModel | None = None
 _model_lock = threading.Lock()
 
@@ -490,122 +492,129 @@ def export_json(job_id: str):
     )
 
 
+def _video_fonts(scale: float):
+    paths=[("C:/Windows/Fonts/arialbd.ttf","C:/Windows/Fonts/arial.ttf"),
+      ("/System/Library/Fonts/Supplemental/Arial Bold.ttf","/System/Library/Fonts/Supplemental/Arial.ttf"),
+      ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf","/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")]
+    for bold,reg in paths:
+        try:
+            ImageFont.truetype(bold,20); ImageFont.truetype(reg,20)
+            return (lambda sz,b=bold: ImageFont.truetype(b,max(10,int(sz*scale))),
+                    lambda sz,r=reg: ImageFont.truetype(r,max(10,int(sz*scale))))
+        except Exception: continue
+    return (lambda sz: ImageFont.load_default(), lambda sz: ImageFont.load_default())
+
+def _fit_font(draw,text,maker,size,max_w):
+    while size>20:
+        f=maker(size); b=draw.textbbox((0,0),text,font=f)
+        if b[2]-b[0]<=max_w: return f
+        size-=4
+    return maker(size)
+
+def _render_video(job_id: str, width: int, height: int, fps: int) -> None:
+    st=VIDEO_JOBS[job_id]
+    try:
+        job=JOBS[job_id]; r=job["result"]; lines=sorted(r["lines"],key=lambda x:float(x["start"]))
+        duration=max(0.1,float(r.get("duration") or (lines[-1]["end"] if lines else 30)))
+        out_path=VIDEO_DIR/f"{job_id}.mp4"; tmp_path=VIDEO_DIR/f"{job_id}.tmp.mp4"
+        scale=height/1080.0; bold,reg=_video_fonts(scale)
+        total=max(1,int(round(duration*fps)))
+        cmd=[FFMPEG_EXE,"-y","-f","rawvideo","-pix_fmt","rgb24","-s",f"{width}x{height}",
+             "-r",str(fps),"-i","-","-i",job["audio_path"],
+             "-map","0:v:0","-map","1:a:0","-c:v","libx264","-profile:v","high","-level","4.1",
+             "-preset","veryfast","-crf","18","-pix_fmt","yuv420p","-r",str(fps),
+             "-c:a","aac","-b:a","192k","-ar","48000","-ac","2",
+             "-af","aresample=48000,apad","-t",f"{duration:.3f}",
+             "-movflags","+faststart",str(tmp_path)]
+        proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        spacing=int(118*scale); cx=width//2; cy=height//2
+        for f in range(total):
+            t=f/fps
+            cur=0
+            for i,ln in enumerate(lines):
+                if float(ln["start"])<=t: cur=i
+                else: break
+            # rolagem suave: transiciona p/ próxima linha nos 0,5s antes dela
+            frac=float(cur)
+            if cur+1<len(lines):
+                nxt=float(lines[cur+1]["start"]); remain=nxt-t
+                if 0<remain<0.5:
+                    x=1-remain/0.5; frac=cur+x*x*(3-2*x)
+            img=Image.new("RGB",(width,height),(10,12,18)); draw=ImageDraw.Draw(img)
+            draw.text((int(48*scale),int(34*scale)),"A Media Presenter TP",(255,255,255),font=bold(34))
+            # seta lateral
+            ay=cy; draw.polygon([(int(38*scale),ay-int(24*scale)),(int(38*scale),ay+int(24*scale)),(int(82*scale),ay)],fill=(240,136,62))
+            for i,ln in enumerate(lines):
+                y=cy+(i-frac)*spacing
+                if y<-spacing or y>height+spacing: continue
+                text=str(ln["text"]); is_cur=(i==cur)
+                if is_cur:
+                    draw.rounded_rectangle([int(110*scale),y-int(58*scale),width-int(60*scale),y+int(58*scale)],radius=int(18*scale),fill=(24,42,30))
+                    fnt=_fit_font(draw,text,bold,64,width-int(260*scale))
+                    words=ln.get("words") or []
+                    if words:
+                        widths=[]
+                        for w in words:
+                            b=draw.textbbox((0,0),str(w["word"])+" ",font=fnt); widths.append(b[2]-b[0])
+                        x=cx-sum(widths)//2
+                        for w,ww in zip(words,widths):
+                            done=t>=float(w.get("start",0)); active=float(w.get("start",0))<=t<float(w.get("end",0))
+                            col=(210,168,255) if active else ((63,185,80) if done else (230,237,243))
+                            draw.text((x,y),str(w["word"]),font=fnt,fill=col,anchor="lm"); x+=ww
+                    else:
+                        draw.text((cx,y),text,font=fnt,fill=(63,185,80),anchor="mm")
+                else:
+                    dist=min(3,abs(i-cur)); shade=[150,115,85,60][dist]
+                    fnt=_fit_font(draw,text,reg,44,width-int(300*scale))
+                    draw.text((cx,y),text,font=fnt,fill=(shade,shade+8,shade+16),anchor="mm")
+            bar_y=height-int(42*scale)
+            draw.rounded_rectangle([int(60*scale),bar_y,width-int(60*scale),bar_y+int(12*scale)],radius=6,fill=(40,45,55))
+            bw=int((t/duration)*(width-int(120*scale)))
+            if bw>0: draw.rounded_rectangle([int(60*scale),bar_y,int(60*scale)+bw,bar_y+int(12*scale)],radius=6,fill=(46,160,67))
+            try: proc.stdin.write(img.tobytes())
+            except BrokenPipeError: break
+            if f%max(1,fps//2)==0 or f==total-1:
+                st.update(progress=round(100*(f+1)/total,1),frame=f+1,total_frames=total)
+        try: proc.stdin.close()
+        except Exception: pass
+        err=proc.stderr.read().decode("utf-8","ignore") if proc.stderr else ""
+        if proc.wait()!=0 or not tmp_path.exists() or tmp_path.stat().st_size==0:
+            raise RuntimeError("ffmpeg: "+(err.strip().splitlines()[-1] if err.strip() else "falha desconhecida"))
+        tmp_path.replace(out_path)
+        st.update(status="done",progress=100.0,url=f"/api/video/{job_id}",
+                  filename=f"{Path(job['filename']).stem}_tp.mp4",size=out_path.stat().st_size)
+    except Exception as e:
+        st.update(status="error",error=str(e))
+
 @app.post("/api/job/{job_id}/video")
 async def generate_video(job_id: str, payload: dict | None = None):
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(404, "Job não encontrado")
+    job=JOBS.get(job_id)
+    if not job: raise HTTPException(404,"Job não encontrado")
+    if not job["result"].get("lines"): raise HTTPException(400,"Sem linhas para renderizar")
+    if not os.path.exists(job["audio_path"]): raise HTTPException(400,"Áudio original não encontrado")
+    payload=payload or {}
+    width=int(payload.get("width",1920)); height=int(payload.get("height",1080)); fps=int(payload.get("fps",30))
+    width=max(320,min(3840,width//2*2)); height=max(240,min(2160,height//2*2)); fps=max(10,min(60,fps))
+    with _video_lock:
+        cur=VIDEO_JOBS.get(job_id)
+        if cur and cur.get("status")=="rendering": return cur
+        VIDEO_JOBS[job_id]={"status":"rendering","progress":0.0,"width":width,"height":height,"fps":fps}
+        threading.Thread(target=_render_video,args=(job_id,width,height,fps),daemon=True).start()
+        return VIDEO_JOBS[job_id]
 
-    payload = payload or {}
-    width = int(payload.get("width", 1280))
-    height = int(payload.get("height", 720))
-    fps = int(payload.get("fps", 15))
-
-    r = job["result"]
-    lines = r["lines"]
-    duration = float(r.get("duration") or 30)
-    if not lines:
-        raise HTTPException(400, "Sem linhas para renderizar")
-
-    out_path = VIDEO_DIR / f"{job_id}.mp4"
-    tmpdir = Path(tempfile.mkdtemp(prefix="tpvid_"))
-
-    try:
-        font_large = font_med = None
-        for bold, regular in [
-            ("C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/arial.ttf"),
-            ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf"),
-            ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-        ]:
-            try:
-                font_large = ImageFont.truetype(bold, 48)
-                font_med = ImageFont.truetype(regular, 32)
-                break
-            except Exception:
-                continue
-        if font_large is None:
-            try:
-                font_large = ImageFont.load_default(size=48)
-                font_med = ImageFont.load_default(size=32)
-            except Exception:
-                font_large = font_med = ImageFont.load_default()
-
-        total_frames = int(duration * fps) + 1
-        pattern = str(tmpdir / "f_%06d.png")
-
-        for f in range(total_frames):
-            t = f / fps
-            img = Image.new("RGB", (width, height), (10, 12, 18))
-            draw = ImageDraw.Draw(img)
-
-            cur = 0
-            for i, ln in enumerate(lines):
-                if ln["start"] <= t:
-                    cur = i
-                else:
-                    break
-
-            for i in range(max(0, cur - 2), min(len(lines), cur + 3)):
-                ln = lines[i]
-                y = height // 2 + (i - cur) * 70 - 20
-                if i == cur:
-                    color = (63, 185, 80)
-                    fnt = font_large
-                    draw.rectangle([30, y - 8, width - 30, y + 55], fill=(25, 40, 30))
-                else:
-                    color = (140, 150, 160)
-                    fnt = font_med
-                text = ln["text"]
-                bbox = draw.textbbox((0, 0), text, font=fnt)
-                tw = bbox[2] - bbox[0]
-                x = max(20, (width - tw) // 2)
-                draw.text((x, y), text, font=fnt, fill=color)
-
-            bar_w = int((t / max(0.1, duration)) * (width - 60))
-            draw.rectangle([30, height - 28, width - 30, height - 16], fill=(40, 45, 55))
-            draw.rectangle([30, height - 28, 30 + max(0, bar_w), height - 16], fill=(35, 134, 54))
-
-            img.save(pattern % f)
-
-        cmd = [
-            FFMPEG_EXE, "-y",
-            "-framerate", str(fps),
-            "-i", pattern,
-            "-i", job["audio_path"],
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "160k",
-            "-shortest", "-movflags", "+faststart",
-            str(out_path),
-        ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        return {
-            "ok": True,
-            "url": f"/api/video/{job_id}",
-            "filename": f"{Path(job['filename']).stem}_tp.mp4",
-        }
-    except Exception as e:
-        raise HTTPException(500, f"Falha ao gerar vídeo: {e}")
-    finally:
-        for p in tmpdir.glob("*.png"):
-            try:
-                p.unlink()
-            except Exception:
-                pass
-        try:
-            tmpdir.rmdir()
-        except Exception:
-            pass
-
+@app.get("/api/job/{job_id}/video/status")
+def video_status(job_id: str):
+    st=VIDEO_JOBS.get(job_id)
+    if not st: raise HTTPException(404,"Vídeo ainda não solicitado")
+    return st
 
 @app.get("/api/video/{job_id}")
 def get_video(job_id: str):
-    path = VIDEO_DIR / f"{job_id}.mp4"
-    if not path.exists():
-        raise HTTPException(404, "Vídeo ainda não gerado")
-    job = JOBS.get(job_id)
-    name = f"{Path(job['filename']).stem}_tp.mp4" if job else f"{job_id}.mp4"
-    return FileResponse(path, media_type="video/mp4", filename=name)
+    path=VIDEO_DIR/f"{job_id}.mp4"
+    if not path.exists(): raise HTTPException(404,"Vídeo ainda não gerado")
+    job=JOBS.get(job_id)
+    name=f"{Path(job['filename']).stem}_tp.mp4" if job else f"{job_id}.mp4"
+    return FileResponse(path,media_type="video/mp4",filename=name)
 
 
 # ---------------------------------------------------------------------------
@@ -828,7 +837,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <button id="btnExportVtt">VTT</button>
     <button id="btnExportTxt">TXT</button>
     <button id="btnExportJson">JSON</button>
-    <button id="btnVideo" title="Gerar MP4 (pode demorar)">MP4</button>
+    <button id="btnVideo" title="Gerar vídeo MP4 1920x1080 com áudio e letra sincronizada">🎬 Gerar MP4 1080p</button>
   </div>
 </div>
 
@@ -907,7 +916,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <strong>Offset</strong> desloca todos os tempos.<br/>
       <strong>Reagrupar</strong> refaz as linhas com novos limites.<br/>
       <strong>SRT/VTT</strong> para editores e outros teleprompters.<br/>
-      <strong>MP4</strong> gera vídeo com texto sincronizado (demora).
+      <strong>🎬 Gerar MP4 1080p</strong> cria vídeo 1920×1080 com o áudio original e a letra rolando sincronizada, pronto para baixar e usar depois.
     </p>
     <div class="row"><button id="btnCloseHelp" class="primary">Fechar</button></div>
   </div>
@@ -1201,25 +1210,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   $("#btnVideo").addEventListener("click", async () => {
     if (!jobId) return;
-    setStatus("Gerando MP4… isso pode demorar alguns minutos.");
-    $("#btnVideo").disabled = true;
+    const btn=$("#btnVideo"); btn.disabled=true;
     try {
-      const res = await fetch("/api/job/" + jobId + "/video", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ width: 1280, height: 720, fps: 15 }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || "Falha");
+      let res=await fetch("/api/job/"+jobId+"/video",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({width:1920,height:1080,fps:30})});
+      if(!res.ok){const e=await res.json().catch(()=>({}));throw new Error(e.detail||"Falha ao iniciar");}
+      while(true){
+        res=await fetch("/api/job/"+jobId+"/video/status");
+        if(!res.ok) throw new Error("Falha ao consultar progresso");
+        const st=await res.json();
+        if(st.status==="done"){
+          setStatus('✅ Vídeo MP4 pronto (1920×1080) — <a href="'+st.url+'" download="'+st.filename+'" style="color:var(--highlight);font-weight:bold">⬇ Baixar MP4</a>');
+          const a=document.createElement("a"); a.href=st.url; a.download=st.filename; a.click();
+          break;
+        }
+        if(st.status==="error") throw new Error(st.error||"Falha ao gerar vídeo");
+        setStatus("🎬 Gerando MP4 1080p… "+Math.round(st.progress||0)+"%");
+        await new Promise(r=>setTimeout(r,600));
       }
-      const data = await res.json();
-      setStatus('Vídeo pronto — <a href="' + data.url + '" download style="color:var(--highlight)">baixar MP4</a>');
-    } catch (e) {
-      setStatus("Erro no vídeo: " + e.message, true);
-    } finally {
-      $("#btnVideo").disabled = false;
-    }
+    } catch(e){ setStatus("Erro no vídeo: "+e.message,true); }
+    finally{ btn.disabled=false; }
   });
 
   btnEdit.addEventListener("click", () => {

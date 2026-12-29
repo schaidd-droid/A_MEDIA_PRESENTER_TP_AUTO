@@ -18,3 +18,30 @@ assert "-->" in tp.lines_to_srt(lines, 10) and "WEBVTT" in tp.lines_to_vtt(lines
 port = tp._free_port(8765); assert 8765 <= port < 8785, port
 assert tp.FFMPEG_EXE, "ffmpeg"
 print("OK test_app: import, /, /logo.png, 404, upload inválido, linhas, SRT/VTT, porta", port, "ffmpeg", tp.FFMPEG_EXE)
+
+# --- MP4 real curto: 1920x1080 H.264/AAC, áudio + letra sincronizada ---
+import subprocess, time, pathlib
+audio = pathlib.Path(tp.UPLOAD_DIR) / "teste_mp4.wav"
+subprocess.run([tp.FFMPEG_EXE, "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                "-ar", "44100", "-ac", "2", str(audio)], check=True,
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def _ln(text, start, end):
+    ws = text.split(); step = (end - start) / len(ws)
+    return {"text": text, "start": start, "end": end,
+            "words": [{"word": w, "start": start + i * step, "end": start + (i + 1) * step}
+                      for i, w in enumerate(ws)]}
+tp.JOBS["teste_mp4"] = {"audio_path": str(audio), "audio_ext": ".wav", "filename": "teste.mp3",
+    "result": {"duration": 3.0, "lines": [_ln("primeira linha da musica", 0.0, 1.5),
+                                          _ln("segunda linha sincronizada", 1.5, 3.0)]}}
+r = c.post("/api/job/teste_mp4/video", json={"width": 1920, "height": 1080, "fps": 30})
+assert r.status_code == 200 and r.json()["status"] == "rendering", r.text
+for _ in range(120):
+    st = c.get("/api/job/teste_mp4/video/status").json()
+    if st["status"] in ("done", "error"): break
+    time.sleep(0.5)
+assert st["status"] == "done" and st["progress"] == 100.0, st
+r = c.get("/api/video/teste_mp4"); assert r.status_code == 200 and len(r.content) > 10000
+mp4 = pathlib.Path(tp.VIDEO_DIR) / "teste_mp4.mp4"
+info = subprocess.run([tp.FFMPEG_EXE, "-i", str(mp4)], capture_output=True, text=True).stderr
+assert "1920x1080" in info and "h264" in info and "aac" in info, info
+print("OK MP4:", mp4.stat().st_size, "bytes", [l.strip() for l in info.splitlines() if "Stream" in l])
