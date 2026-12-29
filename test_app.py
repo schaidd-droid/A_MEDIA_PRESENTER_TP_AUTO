@@ -97,7 +97,7 @@ def fake_run(model, audio, lang, vad, cb, stage, **kw):
     return ws, " ".join(w["word"] for w in ws), \
         type("I", (), {"language": "en", "language_probability": 0.9, "duration": 160.0})()
 orig_run, orig_model = tp._run_whisper, tp.get_model
-tp._run_whisper, tp.get_model = fake_run, lambda *a: object()
+tp._run_whisper, tp.get_model = fake_run, lambda *a, **kw: object()
 try:
     r = tp.transcribe_audio(str(audio), language=None)
     assert len(calls) >= 2 and len(r["words"]) == 80 and r["warning"] is None, (calls, len(r["words"]))
@@ -120,11 +120,11 @@ def test_v04():
 test_v04()
 
 # --- v0.4.2: faixa de progresso do MP4 bem visível, % grande ---
-assert tp.VERSION == "0.5", tp.VERSION
+assert tp.VERSION == "0.6", tp.VERSION
 html = c.get("/").text
 for frag in ['id="mp4Progress"', 'id="mp4ProgressPct"', 'id="mp4ProgressBar"',
              'id="mp4ProgressTrack"', 'role="progressbar"', "showMp4Progress",
-             "font-size:3.2rem", "height:34px", "v0.5",
+             "font-size:3.2rem", "height:34px", "v0.6",
              "btnBig.disabled=true", "Quadro "]:
     assert frag in html, frag
 print("OK v0.4.2: faixa de progresso MP4 visível, % grande (3.2rem), barra 34px")
@@ -147,9 +147,10 @@ assert corr == [], corr
 ws, corr = tp.correct_pt_words(_W("basoura barrendo", prob=0.95))
 assert corr == [], corr
 assert tp._quality_profile("qualidade")["model"] == "medium"
-assert tp._quality_profile("qualidade")["beam_size"] >= 8
-assert tp._quality_profile("rapida")["model"] == "small"
-assert tp._quality_profile(None)["model"] == "medium"
+assert tp._quality_profile("qualidade")["beam_size"] >= 5
+assert tp._quality_profile("rapida")["model"] == "base"
+assert tp._quality_profile("equilibrada")["model"] == "small"
+assert tp._quality_profile(None)["model"] == "small", "padrao equilibrado"
 prompt = tp.build_initial_prompt("pt", "vassoura, varrendo")
 assert "português brasileiro" in prompt and "vassoura" in prompt, prompt
 html = c.get("/").text
@@ -195,3 +196,33 @@ try:
 finally:
     tp.transcribe_audio = orig2
 print("OK v0.5: medium/small, PT forçado, vocabulário, dicionário basoura->vassoura/barrendo->varrendo, editor+regenerar")
+
+# --- v0.6: PDF acentuado, sem JSON, sem console, padrão equilibrado ---
+html = c.get("/").text
+assert "btnExportJson" not in html and ">JSON<" not in html
+assert c.get("/api/export/pdfjob/json").status_code == 404
+assert "Equilibrada" in html and "tpQualityV6" in html and "XMLHttpRequest" in html
+tp.JOBS["pdfjob2"]={"filename":"Música da Vassoura (ao vivo).mp3","audio_path":"x","audio_ext":".mp3",
+  "result":{"language":"pt","duration":180,"lines":[{"text":"varrendo com a vassoura coração","start":1.2,"end":3,"words":[]}],"words":[],"text":"x"}}
+r=c.get("/api/export/pdfjob2/pdf")
+assert r.status_code==200 and r.content[:4]==b"%PDF" and len(r.content)>5000, (r.status_code, r.text[:200])
+assert "filename*=UTF-8''" in r.headers["content-disposition"], r.headers["content-disposition"]
+for fmt in ["srt","vtt","txt"]:
+    r=c.get(f"/api/export/pdfjob2/{fmt}"); assert r.status_code==200, (fmt,r.status_code)
+# job nao pronto -> 409 visivel, nao 500
+tp.JOBS["pending"]={"filename":"m.mp3","audio_path":"x","audio_ext":".mp3","result":None,"status":"transcribing"}
+assert c.get("/api/export/pending/pdf").status_code==409
+assert c.put("/api/job/pending/lines",json={"lines":[]}).status_code==409
+# subprocess sem console no Windows
+src=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),"app.py")).read()
+assert src.count("_no_window_kwargs()")>=3 and "CREATE_NO_WINDOW" in src
+assert "pydub" not in src
+assert c.get("/api/health").json()["version"]=="0.6"
+assert c.get("/api/model/status").status_code==200
+for wf in ["build-windows.yml","build-macos.yml"]:
+    w=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),"upload","workflows",wf)).read()
+    assert "--windowed" in w and "--noconsole" in w, wf
+print("OK v0.6: PDF com acento baixa, sem JSON, CREATE_NO_WINDOW, equilibrada padrao, 409 visivel")
+
+assert "position:sticky" in html and "setStickyOffsets" in html and "--sticky-toolbar" in html
+print("OK v0.6 sticky: controles superiores fixos ao rolar")

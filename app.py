@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-A Media Presenter TP — Auto (v0.2)
+A Media Presenter TP — Auto (v0.6)
 Teleprompter sincronizado com transcrição automática + ferramentas.
 
 Funcionalidades:
@@ -12,7 +12,7 @@ Funcionalidades:
   • Edição manual de texto e tempos
   • Offset global, velocidade de reprodução
   • Espelho, tamanho da fonte
-  • Exportar SRT, VTT, TXT, JSON (projeto)
+  • Exportar SRT, VTT, TXT e PDF da letra
   • Gerar vídeo MP4 1920x1080 (H.264/AAC) com áudio original e letra sincronizada
   • Seek, atalhos de teclado
   • Modo Telão (fullscreen)
@@ -21,7 +21,6 @@ Funcionalidades:
 from __future__ import annotations
 
 import difflib
-import json
 import re
 import unicodedata
 import os
@@ -36,32 +35,43 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Query
-from fastapi.responses import HTMLResponse, FileResponse, Response
-import numpy as np
-from faster_whisper import WhisperModel
-from pydub import AudioSegment
+from fastapi import FastAPI, File, UploadFile, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, FileResponse, Response, JSONResponse
 from PIL import Image, ImageDraw, ImageFont
+# numpy/faster_whisper são pesados: import preguiçoso p/ o navegador abrir
+# rápido na inicialização (antes a tela demorava a aparecer).
 
 def _setup_ffmpeg() -> str:
-    """Usa ffmpeg embutido (imageio-ffmpeg) p/ pydub e MP4, sem instalar nada."""
+    """Usa ffmpeg embutido (imageio-ffmpeg) p/ áudio e MP4, sem instalar nada."""
     try:
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
         if exe and os.path.exists(exe):
             os.environ["FFMPEG_BINARY"] = exe
-            try:
-                from pydub import AudioSegment as _AS
-                _AS.converter = exe
-                _AS.ffmpeg = exe
-            except Exception:
-                pass
             return exe
     except Exception:
         pass
     return "ffmpeg"
 
 FFMPEG_EXE = _setup_ffmpeg()
+
+def _no_window_kwargs() -> dict:
+    """Windows: NUNCA abrir console (CMD/PowerShell preto) p/ subprocesso.
+    Num exe --windowed, um filho console (ffmpeg) ganha janela própria se
+    não passarmos CREATE_NO_WINDOW — era a tela preta que o Alan via."""
+    if sys.platform.startswith("win"):
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+def _content_disposition(filename: str) -> str:
+    """Download com nome acentuado sem quebrar (RFC 5987).
+    v0.5: filename="Música_letra.pdf" -> header inválido -> erro 500 e o
+    PDF 'não era gerado' (silencioso na tela)."""
+    from urllib.parse import quote
+    ascii_name = unicodedata.normalize("NFKD", filename).encode(
+        "ascii", "ignore").decode().replace('"', "").strip() or "letra.pdf"
+    return (f'attachment; filename="{ascii_name}"; '
+            f"filename*=UTF-8''{quote(filename)}")
 
 def _resource(name: str) -> Path:
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -71,22 +81,25 @@ def _resource(name: str) -> Path:
 # Configuração
 # ---------------------------------------------------------------------------
 APP_NAME = "A Media Presenter TP — Auto"
-VERSION = "0.5"
+VERSION = "0.6"
 
-WHISPER_MODEL_SIZE = "medium"  # padrão da qualidade alta
+WHISPER_MODEL_SIZE = "small"  # padrão equilibrado (v0.6)
 WHISPER_DEVICE = "cpu"
 WHISPER_COMPUTE = "int8"
-# v0.5: qualidade configurável. "qualidade" = modelo maior (medium),
-# acerta bem mais em português cantado, mas baixa ~1,5 GB na 1ª vez e
-# demora mais; "rapida" = small (o de antes). Nenhum modelo é 100% em
-# música — por isso há correção por dicionário + editor fácil.
+# v0.6: padrão EQUILIBRADO (small) — o medium como padrão deixava tudo
+# lento (download ~1,5 GB + transcrição pesada no notebook). Qualidade
+# alta (medium) continua disponível p/ quem quiser, sabendo que demora.
 QUALITY_PROFILES = {
-    "qualidade": {"model": "medium", "beam_size": 8, "best_of": 8,
+    "equilibrada": {"model": "small", "beam_size": 5, "best_of": 5,
+                    "label": "Equilibrada (small)"},
+    "qualidade": {"model": "medium", "beam_size": 5, "best_of": 5,
                   "label": "Qualidade alta (medium)"},
-    "rapida": {"model": "small", "beam_size": 5, "best_of": 5,
-               "label": "Rápida (small)"},
+    "rapida": {"model": "base", "beam_size": 3, "best_of": 3,
+               "label": "Rápida (base)"},
 }
-DEFAULT_QUALITY = "qualidade"
+DEFAULT_QUALITY = "equilibrada"
+_MODEL_MB = {"base": 150, "small": 500, "medium": 1500}
+MAX_UPLOAD_BYTES = 250 * 1024 * 1024
 
 def _quality_profile(quality):
     return QUALITY_PROFILES.get((quality or "").strip().lower(),
@@ -105,25 +118,68 @@ app = FastAPI(title=APP_NAME, version=VERSION)
 JOBS: dict[str, dict[str, Any]] = {}
 VIDEO_JOBS: dict[str, dict[str, Any]] = {}
 _video_lock = threading.Lock()
-_models: dict[str, WhisperModel] = {}
+_models: dict = {}
 _model_lock = threading.Lock()
+_transcribe_lock = threading.Lock()  # 1 transcrição por vez (CPU não briga)
+MODEL_STATUS = {"state": "idle", "model": None, "detail": "", "mb": 0}
 
+def _model_cache_mb(size: str) -> float:
+    try:
+        base = Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface")
+        d = base / "hub" / f"models--Systran--faster-whisper-{size}"
+        return sum(f.stat().st_size for f in d.rglob("*") if f.is_file()) / 1e6
+    except Exception:
+        return 0.0
 
-def get_model(model_size: str | None = None) -> WhisperModel:
+def get_model(model_size: str | None = None, progress_cb=None):
     size = model_size or WHISPER_MODEL_SIZE
     with _model_lock:
         if size not in _models:
-            print(f"[TP] Carregando Whisper '{size}' ({WHISPER_DEVICE}/{WHISPER_COMPUTE})...")
-            _models[size] = WhisperModel(
-                size, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE)
-            print("[TP] Modelo pronto.")
+            from faster_whisper import WhisperModel  # import preguiçoso
+            total = _MODEL_MB.get(size, 500)
+            cached = _model_cache_mb(size)
+            downloading = cached < total * 0.8
+            MODEL_STATUS.update(state="downloading" if downloading else "loading",
+                                model=size, mb=round(cached))
+            stop = threading.Event()
+            def _watch():
+                t0 = time.time()
+                while not stop.wait(1.0):
+                    mb = _model_cache_mb(size)
+                    MODEL_STATUS.update(mb=round(mb))
+                    if progress_cb:
+                        if downloading:
+                            pct = min(95, int(100 * mb / total)) if total else 0
+                            progress_cb(f"Baixando o modelo de transcrição "
+                                        f"({mb:.0f} de ~{total} MB — só na 1ª vez)…",
+                                        max(1, pct // 4), 0)
+                        else:
+                            progress_cb(f"Carregando o modelo de transcrição… "
+                                        f"({int(time.time()-t0)}s)", 2, 0)
+            threading.Thread(target=_watch, daemon=True).start()
+            try:
+                threads = max(2, min(8, os.cpu_count() or 4))
+                _models[size] = WhisperModel(
+                    size, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE,
+                    cpu_threads=threads, num_workers=1)
+            finally:
+                stop.set()
+            MODEL_STATUS.update(state="ready", model=size,
+                                mb=round(_model_cache_mb(size)))
         return _models[size]
+
+def preload_model():
+    """Pré-carrega o modelo equilibrado em segundo plano ao abrir."""
+    try:
+        get_model(QUALITY_PROFILES[DEFAULT_QUALITY]["model"])
+    except Exception as e:
+        MODEL_STATUS.update(state="error", detail=str(e)[:200])
 
 
 # ---------------------------------------------------------------------------
 # Transcrição + agrupamento
 # ---------------------------------------------------------------------------
-def _load_audio_16k(path: str) -> "np.ndarray":
+def _load_audio_16k(path: str):
     """Decodifica p/ float32 mono 16 kHz com o ffmpeg embutido.
 
     NÃO usa faster_whisper.decode_audio (PyAV): faster-whisper 1.2.1 passa
@@ -131,11 +187,15 @@ def _load_audio_16k(path: str) -> "np.ndarray":
     transcrição quebrava com TypeError em build novo. Passando o array
     pronto ao transcribe(), o caminho PyAV nunca é acionado.
     """
-    proc = subprocess.run(
-        [FFMPEG_EXE, "-v", "error", "-i", path,
-         "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
-        capture_output=True,
-    )
+    import numpy as np
+    try:
+        proc = subprocess.run(
+            [FFMPEG_EXE, "-v", "error", "-i", path,
+             "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
+            capture_output=True, timeout=180, **_no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("O áudio demorou demais para ser lido (arquivo muito grande ou danificado?).")
     if proc.returncode != 0 or not proc.stdout:
         raise RuntimeError(
             "Não consegui decodificar o áudio: "
@@ -327,7 +387,7 @@ def _run_whisper(model,audio,language,vad,progress_cb,stage,quality=None,vocab="
     kw=dict(language=language,word_timestamps=True,
             beam_size=prof["beam_size"],best_of=prof["best_of"],
             initial_prompt=build_initial_prompt(language,vocab),
-            temperature=[0.0,0.2,0.4,0.6,0.8,1.0],
+            temperature=[0.0,0.2,0.4],  # menos re-tentativas = mais rápido
             condition_on_previous_text=False,   # evita loop/alucinação em refrão
             compression_ratio_threshold=2.4,log_prob_threshold=-1.0,
             no_speech_threshold=0.6,hallucination_silence_threshold=2.0)
@@ -368,8 +428,8 @@ def transcribe_audio(path: str, language: str | None = None, progress_cb=None,
     2:40). Se vier pouca palavra, tenta VAD frouxo e, no Auto, pt/en."""
     prof=_quality_profile(quality)
     if progress_cb: progress_cb(
-        f"Carregando modelo Whisper {prof['label']} (1ª vez baixa o modelo)…",0,0)
-    model=get_model(prof["model"])
+        f"Preparando o modelo {prof['label']}…",0,0)
+    model=get_model(prof["model"], progress_cb=progress_cb)
     if progress_cb: progress_cb("Preparando áudio…",2,0)
     audio=_load_audio_16k(path)
     peak=float(abs(audio).max()) if len(audio) else 0.0
@@ -389,12 +449,11 @@ def transcribe_audio(path: str, language: str | None = None, progress_cb=None,
         w2,t2,i2=attempt(language,True,"Poucas palavras — tentando de novo (filtro de voz frouxo)…")
         if _quality(w2,duration)>_quality(words,duration): words,text,info=w2,t2,i2
     if len(words)<max(15,duration*0.35) and not language:
-        for lang in ("pt","en"):
-            if getattr(info,"language",None)==lang and attempts[-1]["palavras"]==len(words):
-                continue
-            w2,t2,i2=attempt(lang,False,f"Poucas palavras — tentando em {'português' if lang=='pt' else 'inglês'}…")
-            if _quality(w2,duration)>_quality(words,duration): words,text,info=w2,t2,i2
-            if len(words)>=max(15,duration*0.35): break
+        # no máximo UMA tentativa extra de idioma (antes eram até 4 passadas
+        # completas = minutos a mais sem avisar)
+        lang = "en" if getattr(info,"language",None)=="pt" else "pt"
+        w2,t2,i2=attempt(lang,False,f"Poucas palavras — tentando em {'português' if lang=='pt' else 'inglês'}…")
+        if _quality(w2,duration)>_quality(words,duration): words,text,info=w2,t2,i2
     # v0.5: correção por dicionário só em português (forçado ou detectado)
     corrections=[]
     eff_lang=language or getattr(info,"language",None)
@@ -555,6 +614,21 @@ def logo():
 def index():
     return HTML_PAGE
 
+@app.get("/api/health")
+def health():
+    return {"ok": True, "app": APP_NAME, "version": VERSION}
+
+@app.get("/api/model/status")
+def model_status():
+    return MODEL_STATUS
+
+@app.exception_handler(Exception)
+async def _unhandled(request: Request, exc: Exception):
+    # erro sempre visível na tela (nada de falha silenciosa)
+    import traceback; traceback.print_exc()
+    return JSONResponse(status_code=500,
+                        content={"detail": f"Erro interno: {exc}"})
+
 
 def _transcribe_job(job_id: str, analyze_path: str, language, max_chars, pause_s, quality=None, vocab=""):
     job=JOBS[job_id]; t0=time.time()
@@ -562,7 +636,13 @@ def _transcribe_job(job_id: str, analyze_path: str, language, max_chars, pause_s
         job.update(status="transcribing",stage=stage,progress=pct,
                    words_found=nwords,elapsed=round(time.time()-t0,1))
     try:
-        result=transcribe_audio(analyze_path,language=language or None,progress_cb=cb,quality=quality,vocab=vocab)
+        if not _transcribe_lock.acquire(blocking=False):
+            cb("Outra transcrição em andamento — aguardando a vez…",0,0)
+            _transcribe_lock.acquire()
+        try:
+            result=transcribe_audio(analyze_path,language=language or None,progress_cb=cb,quality=quality,vocab=vocab)
+        finally:
+            _transcribe_lock.release()
         result["lines"]=group_words_into_lines(result["words"],max_chars=max_chars,pause_s=pause_s)
         job.update(result=result,status="done",stage="Pronto",progress=100,
                    elapsed=round(time.time()-t0,1))
@@ -605,10 +685,28 @@ async def upload(
         raise HTTPException(400, f"Formato não suportado: {ext}")
     job_id = str(uuid.uuid4())[:12]
     save_path = UPLOAD_DIR / f"{job_id}{ext}"
-    content = await file.read()
-    if len(content) < 1000:
+    total = 0
+    try:
+        with open(save_path, "wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, "Arquivo grande demais (máx. 250 MB).")
+                out.write(chunk)
+    except HTTPException:
+        save_path.unlink(missing_ok=True)
+        raise
+    if total < 1000:
+        save_path.unlink(missing_ok=True)
         raise HTTPException(400, "Arquivo muito pequeno ou inválido")
-    save_path.write_bytes(content)
+    # limpa jobs antigos p/ não acumular memória/arquivos
+    while len(JOBS) > 20:
+        old_id, old = next(iter(JOBS.items()))
+        Path(old.get("audio_path","")).unlink(missing_ok=True)
+        JOBS.pop(old_id, None)
     JOBS[job_id] = {"audio_path": str(save_path), "audio_ext": ext,
                     "result": None, "filename": file.filename,
                     "max_chars": max_chars, "pause_s": pause_s,
@@ -650,6 +748,14 @@ async def retranscribe(job_id: str, payload: dict | None = None):
     return _job_payload(job_id)
 
 
+def _ready_job(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job não encontrado")
+    if not job.get("result"):
+        raise HTTPException(409, "A transcrição ainda não terminou — aguarde e tente de novo.")
+    return job
+
 @app.get("/api/audio/{job_id}")
 def get_audio(job_id: str):
     job = JOBS.get(job_id)
@@ -687,9 +793,7 @@ def get_job(job_id: str):
 
 @app.put("/api/job/{job_id}/lines")
 async def update_lines(job_id: str, payload: dict):
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(404, "Job não encontrado")
+    job = _ready_job(job_id)
     lines = payload.get("lines")
     if not isinstance(lines, list):
         raise HTTPException(400, "lines deve ser uma lista")
@@ -716,9 +820,7 @@ async def update_lines(job_id: str, payload: dict):
 
 @app.post("/api/job/{job_id}/regroup")
 async def regroup(job_id: str, payload: dict | None = None):
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(404, "Job não encontrado")
+    job = _ready_job(job_id)
     payload = payload or {}
     max_chars = int(payload.get("max_chars", job.get("max_chars", 48)))
     pause_s = float(payload.get("pause_s", job.get("pause_s", 0.55)))
@@ -732,9 +834,7 @@ async def regroup(job_id: str, payload: dict | None = None):
 
 @app.post("/api/job/{job_id}/offset")
 async def apply_offset(job_id: str, payload: dict):
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(404, "Job não encontrado")
+    job = _ready_job(job_id)
     delta = float(payload.get("delta", 0))
     for ln in job["result"]["lines"]:
         ln["start"] = max(0.0, round(ln["start"] + delta, 3))
@@ -750,64 +850,36 @@ async def apply_offset(job_id: str, payload: dict):
 
 @app.get("/api/export/{job_id}/srt")
 def export_srt(job_id: str):
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(404, "Job não encontrado")
+    job = _ready_job(job_id)
     r = job["result"]
     body = lines_to_srt(r["lines"], r.get("duration"))
     return Response(
         content=body,
         media_type="application/x-subrip",
-        headers={"Content-Disposition": f'attachment; filename="{Path(job["filename"]).stem}.srt"'},
+        headers={"Content-Disposition": _content_disposition(f"{Path(job['filename']).stem}.srt")},
     )
 
 
 @app.get("/api/export/{job_id}/vtt")
 def export_vtt(job_id: str):
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(404, "Job não encontrado")
+    job = _ready_job(job_id)
     r = job["result"]
     body = lines_to_vtt(r["lines"], r.get("duration"))
     return Response(
         content=body,
         media_type="text/vtt",
-        headers={"Content-Disposition": f'attachment; filename="{Path(job["filename"]).stem}.vtt"'},
+        headers={"Content-Disposition": _content_disposition(f"{Path(job['filename']).stem}.vtt")},
     )
 
 
 @app.get("/api/export/{job_id}/txt")
 def export_txt(job_id: str):
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(404, "Job não encontrado")
+    job = _ready_job(job_id)
     text = job["result"].get("text") or "\n".join(l["text"] for l in job["result"]["lines"])
     return Response(
         content=text,
         media_type="text/plain; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{Path(job["filename"]).stem}.txt"'},
-    )
-
-
-@app.get("/api/export/{job_id}/json")
-def export_json(job_id: str):
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(404, "Job não encontrado")
-    data = {
-        "version": VERSION,
-        "filename": job["filename"],
-        "language": job["result"].get("language"),
-        "duration": job["result"].get("duration"),
-        "lines": job["result"]["lines"],
-        "words": job["result"].get("words"),
-        "text": job["result"].get("text"),
-    }
-    body = json.dumps(data, ensure_ascii=False, indent=2)
-    return Response(
-        content=body,
-        media_type="application/json",
-        headers={"Content-Disposition": f'attachment; filename="{Path(job["filename"]).stem}.tpproj.json"'},
+        headers={"Content-Disposition": _content_disposition(f"{Path(job['filename']).stem}.txt")},
     )
 
 
@@ -817,7 +889,7 @@ def _make_pdf(job) -> bytes:
     from io import BytesIO
     W,H=595,842; pages=[]; r=job["result"]; lines=r.get("lines") or []
     def fonts():
-        bold,reg=_video_fonts(1.4); return bold,reg
+        bold,reg=_video_fonts(1.0); return bold,reg
     bold,reg=fonts()
     def new_page(first=False):
         img=Image.new("RGB",(W,H),(10,13,19)); d=ImageDraw.Draw(img)
@@ -837,6 +909,8 @@ def _make_pdf(job) -> bytes:
     meta=f"{len(lines)} linhas · idioma {r.get('language') or '?'} · {int(dur//60):02d}:{dur%60:04.1f}"
     d.text((W//2,y),meta,font=reg(16),fill=(139,148,158),anchor="ma"); y+=46
     d.rounded_rectangle([36,y,W-36,y+2],radius=1,fill=(0,224,198)); y+=26
+    if not lines:
+        d.text((W//2,y+20),"Nenhuma linha reconhecida nesta música.",font=reg(20),fill=(230,237,243),anchor="ma"); y+=60
     for ln in lines:
         # quebra texto
         words=str(ln["text"]).split(); rows=[]; cur=""
@@ -861,17 +935,28 @@ def _make_pdf(job) -> bytes:
 
 @app.get("/api/export/{job_id}/pdf")
 def export_pdf(job_id: str):
-    job=JOBS.get(job_id)
-    if not job or not job.get("result"): raise HTTPException(404,"Job não encontrado")
-    return Response(content=_make_pdf(job),media_type="application/pdf",
-      headers={"Content-Disposition":f'attachment; filename="{Path(job["filename"]).stem}_letra.pdf"'})
+    job=_ready_job(job_id)
+    try:
+        data=_make_pdf(job)
+    except Exception as e:
+        raise HTTPException(500, f"Não consegui gerar o PDF: {e}")
+    if not data.startswith(b"%PDF"):
+        raise HTTPException(500, "Não consegui gerar o PDF (arquivo inválido).")
+    return Response(content=data,media_type="application/pdf",
+      headers={"Content-Disposition":_content_disposition(f"{Path(job['filename']).stem}_letra.pdf")})
 
 @app.get("/telao",response_class=HTMLResponse)
 def telao_page(): return TELA0_PAGE
 
+_server = None
 @app.post("/api/shutdown")
 def shutdown():
-    threading.Timer(0.4,lambda: os._exit(0)).start(); return {"ok":True}
+    def _stop():
+        if _server is not None:
+            _server.should_exit = True
+        threading.Timer(3.0, lambda: os._exit(0)).start()
+    threading.Timer(0.3, _stop).start()
+    return {"ok": True}
 
 def _video_fonts(scale: float):
     paths=[("C:/Windows/Fonts/arialbd.ttf","C:/Windows/Fonts/arial.ttf"),
@@ -900,14 +985,16 @@ def _render_video(job_id: str, width: int, height: int, fps: int) -> None:
         out_path=VIDEO_DIR/f"{job_id}.mp4"; tmp_path=VIDEO_DIR/f"{job_id}.tmp.mp4"
         scale=height/1080.0; bold,reg=_video_fonts(scale)
         total=max(1,int(round(duration*fps)))
-        cmd=[FFMPEG_EXE,"-y","-f","rawvideo","-pix_fmt","rgb24","-s",f"{width}x{height}",
+        cmd=[FFMPEG_EXE,"-v","error","-y","-f","rawvideo","-pix_fmt","rgb24","-s",f"{width}x{height}",
              "-r",str(fps),"-i","-","-i",job["audio_path"],
              "-map","0:v:0","-map","1:a:0","-c:v","libx264","-profile:v","high","-level","4.1",
              "-preset","veryfast","-crf","18","-pix_fmt","yuv420p","-r",str(fps),
              "-c:a","aac","-b:a","192k","-ar","48000","-ac","2",
              "-af","aresample=48000,apad","-t",f"{duration:.3f}",
              "-movflags","+faststart",str(tmp_path)]
-        proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        err_file=open(VIDEO_DIR/f"{job_id}.ffmpeg.log","wb")
+        proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,
+                              stderr=err_file,**_no_window_kwargs())
         spacing=int(118*scale); cx=width//2; cy=height//2
         for f in range(total):
             t=f/fps
@@ -958,8 +1045,13 @@ def _render_video(job_id: str, width: int, height: int, fps: int) -> None:
                 st.update(progress=round(100*(f+1)/total,1),frame=f+1,total_frames=total)
         try: proc.stdin.close()
         except Exception: pass
-        err=proc.stderr.read().decode("utf-8","ignore") if proc.stderr else ""
-        if proc.wait()!=0 or not tmp_path.exists() or tmp_path.stat().st_size==0:
+        try:
+            rc=proc.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            proc.kill(); rc=-1
+        err_file.close()
+        err=(VIDEO_DIR/f"{job_id}.ffmpeg.log").read_text("utf-8","ignore")[-2000:]
+        if rc!=0 or not tmp_path.exists() or tmp_path.stat().st_size==0:
             raise RuntimeError("ffmpeg: "+(err.strip().splitlines()[-1] if err.strip() else "falha desconhecida"))
         tmp_path.replace(out_path)
         st.update(status="done",progress=100.0,url=f"/api/video/{job_id}",
@@ -969,8 +1061,7 @@ def _render_video(job_id: str, width: int, height: int, fps: int) -> None:
 
 @app.post("/api/job/{job_id}/video")
 async def generate_video(job_id: str, payload: dict | None = None):
-    job=JOBS.get(job_id)
-    if not job: raise HTTPException(404,"Job não encontrado")
+    job=_ready_job(job_id)
     if not job["result"].get("lines"): raise HTTPException(400,"Sem linhas para renderizar")
     if not os.path.exists(job["audio_path"]): raise HTTPException(400,"Áudio original não encontrado")
     payload=payload or {}
@@ -1023,8 +1114,8 @@ function show(t){if(!lines.length)return;let idx=0;lines.forEach((l,i)=>{if(l.st
  const cur=document.querySelectorAll(".line")[idx];if(cur){const y=cur.offsetTop-innerHeight/2+cur.offsetHeight/2;
  document.getElementById("content").style.transform="translateY("+(-y)+"px)";}}
 bc.onmessage=e=>{const d=e.data;if(!d||d.type!=="state")return;
- const changed=JSON.stringify(d.lines)!==JSON.stringify(lines)||d.karaoke!==karaoke;
- lines=d.lines||[];karaoke=d.karaoke;document.documentElement.style.setProperty("--font-scale",d.fontScale||1);
+ const changed=(d.lines!==undefined)||d.karaoke!==karaoke;
+ if(d.lines!==undefined)lines=d.lines||[];karaoke=d.karaoke;document.documentElement.style.setProperty("--font-scale",d.fontScale||1);
  document.getElementById("black").style.display=d.blackout?"block":"none";
  if(changed)render();show(d.time||0);};
 bc.postMessage({type:"hello"});
@@ -1246,6 +1337,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .mp4-progress.error .mp4-progress-pct { color:#f85149; text-shadow:none; }
   .mp4-progress.error .mp4-progress-track { border-color:var(--danger); }
   .mp4-progress.error .mp4-progress-bar { background:var(--danger); animation:none; }
+
+  /* v0.6: quadrante superior de controles FIXO ao rolar — só a
+     letra/preview se movimenta (offsets medidos no JS) */
+  header { position:sticky; top:0; z-index:70; }
+  .status { position:sticky; top:var(--sticky-status,0px); z-index:69; }
+  .transcribe-opts { position:sticky; top:var(--sticky-opts,0px); z-index:68; }
+  .steps { position:sticky; top:var(--sticky-steps,0px); z-index:67; }
+  .toolbar { position:sticky; top:var(--sticky-toolbar,0px); z-index:66; }
+  .player { position:sticky; top:var(--sticky-player,0px); z-index:65; }
 </style>
 </head>
 <body>
@@ -1253,7 +1353,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <img src="/logo.png" alt="A Media Presenter TP" style="height:44px;width:auto" />
   <div>
     <h1>A Media Presenter TP — Auto</h1>
-    <div class="sub">MP3 → transcrição + teleprompter · v0.5</div>
+    <div class="sub">MP3 → transcrição + teleprompter · v0.6</div>
   </div>
   <div class="controls">
     <label class="btn primary" for="fileInput">Carregar áudio</label>
@@ -1279,8 +1379,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="transcribe-opts" id="transcribeOpts">
   <label>🎯 Qualidade da transcrição
     <select id="qualitySelect" title="Modelo de transcrição">
-      <option value="qualidade" selected>Qualidade alta — medium (recomendado, demora mais)</option>
-      <option value="rapida">Rápida — small (mais rápido, erra mais)</option>
+      <option value="equilibrada" selected>Equilibrada — small (recomendado)</option>
+      <option value="qualidade">Qualidade alta — medium (acerta mais, demora bem mais)</option>
+      <option value="rapida">Rápida — base (mais rápido, erra mais)</option>
     </select></label>
   <label class="vocab-label">Palavras da música (opcional)
     <input type="text" id="vocabInput" placeholder="ex.: vassoura, varrendo, nome da cidade…" title="Palavras que aparecem na letra ajudam o programa a acertar" /></label>
@@ -1328,7 +1429,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <button id="btnExportSrt">SRT</button>
     <button id="btnExportVtt">VTT</button>
     <button id="btnExportTxt">TXT</button>
-    <button id="btnExportJson">JSON</button><button id="btnExportPdf">📄 PDF da letra</button>
+<button id="btnExportPdf">📄 PDF da letra</button>
     <button id="btnVideo" title="Gerar vídeo MP4 1920x1080 com áudio e letra sincronizada">🎬 Gerar MP4 1080p</button>
   </div>
 </div>
@@ -1394,7 +1495,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <li>Modo karaoke (palavra a palavra)</li>
       <li>Edição manual de texto e tempos</li>
       <li>Offset, velocidade, espelho, fonte</li>
-      <li>Exportar SRT / VTT / TXT / JSON</li>
+      <li>Exportar SRT / VTT / TXT / PDF da letra</li>
       <li>Gerar vídeo MP4</li>
       <li>Modo Telão (fullscreen)</li>
     </ul>
@@ -1433,7 +1534,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <div class="modal-bg" id="devModal"><div class="modal" style="text-align:center">
 <img src="/logo.png" style="height:90px" alt="logo"/><h3>Desenvolvedor</h3>
-<p><strong style="color:#fff;font-size:1.05rem">Alan Hércules Alves Ferreira</strong><br/>SCHAID TECH · A Media Presenter TP — Auto v0.5</p>
+<p><strong style="color:#fff;font-size:1.05rem">Alan Hércules Alves Ferreira</strong><br/>SCHAID TECH · A Media Presenter TP — Auto v0.6</p>
 <p>📸 <a style="color:var(--highlight)" target="_blank" href="https://instagram.com/alan.coruja">instagram.com/alan.coruja</a><br/>
 🎵 <a style="color:var(--highlight)" target="_blank" href="https://tiktok.com/@alan.coruja">tiktok.com/@alan.coruja</a><br/>
 ▶️ <a style="color:var(--highlight)" target="_blank" href="https://youtube.com/@aitech9558">youtube.com/@aitech9558</a></p>
@@ -1462,11 +1563,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
   const vocabInput = $("#vocabInput");
   try{
     if(localStorage.getItem("tpLang")) langSelect.value=localStorage.getItem("tpLang");
-    if(localStorage.getItem("tpQuality")) qualitySelect.value=localStorage.getItem("tpQuality");
+    if(localStorage.getItem("tpQualityV6")) qualitySelect.value=localStorage.getItem("tpQualityV6");
     if(localStorage.getItem("tpVocab")) vocabInput.value=localStorage.getItem("tpVocab");
   }catch(e){}
   langSelect.addEventListener("change",()=>{try{localStorage.setItem("tpLang",langSelect.value);}catch(e){}});
-  qualitySelect.addEventListener("change",()=>{try{localStorage.setItem("tpQuality",qualitySelect.value);}catch(e){}});
+  qualitySelect.addEventListener("change",()=>{try{localStorage.setItem("tpQualityV6",qualitySelect.value);}catch(e){}});
   vocabInput.addEventListener("change",()=>{try{localStorage.setItem("tpVocab",vocabInput.value);}catch(e){}});
   const speedSelect = $("#speedSelect");
   const editPanel = $("#editPanel");
@@ -1483,9 +1584,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   let editMode = false;
   let animId = null; let telaoWin=null; let blackout=false;
   const bc=("BroadcastChannel" in window)?new BroadcastChannel("tp-auto-telao"):null;
-  function broadcastState(){ if(!bc) return; bc.postMessage({type:"state",lines:lines,time:audio.currentTime||0,playing:!audio.paused,fontScale:fontScale,karaoke:karaoke,mirror:mirror,blackout:blackout,filename:jobId?document.querySelector("#status strong")?.textContent||"":""}); }
-  setInterval(broadcastState,250);
-  if(bc) bc.onmessage=(e)=>{ if(e.data&&e.data.type==="hello") broadcastState(); };
+  let _linesSent="";
+  function broadcastState(force){ if(!bc) return;
+    const key=lines.length+"|"+(lines[0]?.text||"")+"|"+(lines[lines.length-1]?.text||"");
+    const sendLines=force||key!==_linesSent; if(sendLines)_linesSent=key;
+    bc.postMessage({type:"state",lines:sendLines?lines:undefined,time:audio.currentTime||0,playing:!audio.paused,fontScale:fontScale,karaoke:karaoke,mirror:mirror,blackout:blackout}); }
+  setInterval(()=>broadcastState(false),250);
+  if(bc) bc.onmessage=(e)=>{ if(e.data&&e.data.type==="hello") broadcastState(true); };
 
   function setStatus(msg, isError) {
     statusEl.innerHTML = msg;
@@ -1510,9 +1615,40 @@ HTML_PAGE = r"""<!DOCTYPE html>
     [btnPlay, btnStop, btnFs, btnEdit,$('#btnBlackout'),$('#btnCloseTelao')].forEach(b => b.disabled = !on);
   }
 
+  (async()=>{ // avisa se o modelo ainda está baixando/carregando
+    for(let i=0;i<120;i++){
+      try{
+        const st=await (await fetch("/api/model/status")).json();
+        if(st.state==="downloading") setStatus("⬇ Baixando o modelo de transcrição ("+(st.mb||0)+" MB — só na 1ª vez). Pode carregar a música, ela entra na fila.");
+        else if(st.state==="loading") setStatus("⏳ Carregando o modelo de transcrição…");
+        else if(st.state==="ready"){ if(!jobId) setStatus("✅ Pronto. Carregue um MP3 (ou WAV, OGG, FLAC…)."); break; }
+        else if(st.state==="error"){ setStatus("⚠️ Modelo: "+(st.detail||"erro ao carregar"),true); break; }
+        else break;
+      }catch(e){ break; }
+      await new Promise(r=>setTimeout(r,2000));
+    }
+  })();
+
+  function setStickyOffsets(){
+    let top=0; const root=document.documentElement.style;
+    const pin=(sel,name)=>{const el=$(sel); if(!el)return;
+      root.setProperty(name, top+"px");
+      if(getComputedStyle(el).display!=="none") top+=el.offsetHeight;};
+    top=$("header")?$("header").offsetHeight:0;
+    pin(".status","--sticky-status");
+    pin(".transcribe-opts","--sticky-opts");
+    pin(".steps","--sticky-steps");
+    pin(".toolbar","--sticky-toolbar");
+    pin(".player","--sticky-player");
+  }
+  window.addEventListener("resize",setStickyOffsets);
+  new MutationObserver(setStickyOffsets).observe(document.body,{attributes:true,subtree:true,attributeFilter:["class","style"]});
+  setStickyOffsets();
   function setStep(n){[1,2,3].forEach(i=>$("#step"+i).classList.toggle("on",i===n));}
   async function pollJob(id){
+    const t0=Date.now();
     while(true){
+      if(Date.now()-t0>30*60*1000) throw new Error("A transcrição demorou demais (30 min). Tente a qualidade Equilibrada ou Rápida.");
       const res=await fetch("/api/job/"+id+"/status");
       if(!res.ok) throw new Error("Falha ao consultar a transcrição");
       const st=await res.json();
@@ -1561,12 +1697,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
     const lang=langSelect.value;
     let url="/api/upload?max_chars="+($("#maxChars").value||48)+"&pause_s="+($("#pauseS").value||0.55);
     if(lang) url+="&language="+encodeURIComponent(lang);
-    url+="&quality="+encodeURIComponent(qualitySelect.value||"qualidade");
+    url+="&quality="+encodeURIComponent(qualitySelect.value||"equilibrada");
     if(vocabInput.value.trim()) url+="&vocab="+encodeURIComponent(vocabInput.value.trim());
     try{
-      const res=await fetch(url,{method:"POST",body:fd});
-      if(!res.ok){const e=await res.json().catch(()=>({}));throw new Error(e.detail||res.statusText);}
-      const started=await res.json();
+      const started=await new Promise((resolve,reject)=>{
+        const xhr=new XMLHttpRequest();
+        xhr.open("POST",url);
+        xhr.upload.onprogress=(ev)=>{
+          if(ev.lengthComputable){
+            const pct=Math.round(100*ev.loaded/ev.total);
+            $("#loadBar").style.width=pct+"%";
+            $("#loadStage").textContent="Enviando a música… "+pct+"%";
+          }
+        };
+        xhr.onload=()=>{
+          let data={}; try{data=JSON.parse(xhr.responseText);}catch(e){}
+          if(xhr.status>=200&&xhr.status<300) resolve(data);
+          else reject(new Error(data.detail||("Erro "+xhr.status+" no envio")));
+        };
+        xhr.onerror=()=>reject(new Error("Falha de conexão com o programa. Ele ainda está aberto?"));
+        xhr.send(fd);
+      });
       showResult(await pollJob(started.job_id));
     }catch(e){
       showLoading(false); emptyState.style.display="flex"; setStep(1);
@@ -1760,7 +1911,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   $("#btnDev").addEventListener("click",()=>$("#devModal").classList.add("show"));
   $("#btnCloseDev").addEventListener("click",()=>$("#devModal").classList.remove("show"));
   $("#btnQuit").addEventListener("click",async()=>{ if(confirm("Encerrar o A Media Presenter TP Auto?")){ await fetch("/api/shutdown",{method:"POST"}).catch(()=>{}); document.body.innerHTML="<div style='padding:60px;text-align:center;font-family:sans-serif'><h2>Programa encerrado. Pode fechar esta aba.</h2></div>"; }});
-  $("#btnExportPdf").addEventListener("click",()=>download("/api/export/"+jobId+"/pdf"));
+  $("#btnExportPdf").addEventListener("click",(e)=>download("/api/export/"+jobId+"/pdf",e.currentTarget));
   document.addEventListener("fullscreenchange", () => {
     if (!document.fullscreenElement) document.body.classList.remove("fs");
   });
@@ -1813,15 +1964,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
     setStatus("Reagrupado: " + data.line_count + " linhas.");
   });
 
-  function download(url) {
+  async function download(url, btn) {
     if (!jobId) return;
-    const a = document.createElement("a");
-    a.href = url; a.download = ""; a.click();
+    const old = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "Gerando…"; }
+    try {
+      const res = await fetch(url);
+      if (!res.ok) {
+        const e = await res.json().catch(() => ({}));
+        throw new Error(e.detail || ("Erro " + res.status + " ao gerar o arquivo"));
+      }
+      const blob = await res.blob();
+      let name = "letra";
+      const cd = res.headers.get("Content-Disposition") || "";
+      const m = cd.match(/filename\*=UTF-8''([^;]+)/) || cd.match(/filename="([^"]+)"/);
+      if (m) name = decodeURIComponent(m[1]);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob); a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      setStatus("✅ Arquivo gerado: <strong>" + name + "</strong>");
+    } catch (e) {
+      setStatus("❌ " + e.message, true);
+      alert(e.message);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = old; }
+    }
   }
-  $("#btnExportSrt").addEventListener("click", () => download("/api/export/" + jobId + "/srt"));
-  $("#btnExportVtt").addEventListener("click", () => download("/api/export/" + jobId + "/vtt"));
-  $("#btnExportTxt").addEventListener("click", () => download("/api/export/" + jobId + "/txt"));
-  $("#btnExportJson").addEventListener("click", () => download("/api/export/" + jobId + "/json"));
+  $("#btnExportSrt").addEventListener("click", (e) => download("/api/export/" + jobId + "/srt", e.currentTarget));
+  $("#btnExportVtt").addEventListener("click", (e) => download("/api/export/" + jobId + "/vtt", e.currentTarget));
+  $("#btnExportTxt").addEventListener("click", (e) => download("/api/export/" + jobId + "/txt", e.currentTarget));
 
   function showMp4Progress(pct, detail, state) {
     const box=$("#mp4Progress");
@@ -1981,20 +2152,40 @@ def _free_port(start: int = 8765) -> int:
         return int(sock.getsockname()[1])
 
 
+def _already_running():
+    """Se já houver um TP Auto aberto, devolve a URL dele (instância única)."""
+    import urllib.request
+    for port in range(8765, 8785):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=0.3) as r:
+                if b"A Media Presenter TP" in r.read():
+                    return f"http://127.0.0.1:{port}"
+        except Exception:
+            continue
+    return None
+
 if __name__ == "__main__":
-    # executável limpo (--windowed, sem tela preta): log em arquivo
+    # executável limpo (--windowed/--noconsole, sem tela preta): log em arquivo
     try:
-        _logdir=Path.home()/"Documentos"/"A_Media_Presenter_TP_Auto"
+        _logdir=Path.home()/"Documents"/"A_Media_Presenter_TP_Auto"
         _logdir.mkdir(parents=True,exist_ok=True)
-        _lf=open(_logdir/"tp_auto.log","a",encoding="utf-8",buffering=1)
+        _logfile=_logdir/"tp_auto.log"
+        if _logfile.exists() and _logfile.stat().st_size>2_000_000:
+            _logfile.write_text("",encoding="utf-8")
+        _lf=open(_logfile,"a",encoding="utf-8",buffering=1)
         sys.stdout=_lf; sys.stderr=_lf
     except Exception:
         pass
+    existing=_already_running()
+    if existing:
+        webbrowser.open(existing)
+        sys.exit(0)
     import uvicorn
     port = _free_port(8765)
     url = f"http://127.0.0.1:{port}"
-    print(f"\n{APP_NAME} v{VERSION}")
-    print(f"Abrindo no navegador: {url}")
-    print("Use o botão Encerrar na página para fechar o programa.\n")
-    threading.Timer(1.2, lambda: webbrowser.open(url)).start()
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
+    print(f"\n{APP_NAME} v{VERSION} — {url}", flush=True)
+    threading.Thread(target=preload_model, daemon=True).start()
+    threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    config=uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    _server=uvicorn.Server(config)
+    _server.run()

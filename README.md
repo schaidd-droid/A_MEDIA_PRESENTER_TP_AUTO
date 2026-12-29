@@ -3,7 +3,7 @@
 Teleprompter sincronizado com **transcrição automática** (Whisper): envie só o MP3
 (ou WAV, OGG, FLAC, M4A), o programa transcreve, agrupa em linhas e rola
 sincronizado com a música — seta lateral, destaque de linha, karaoke palavra a
-palavra, edição manual, offset, espelho, fonte, exportar SRT/VTT/TXT/JSON,
+palavra, edição manual, offset, espelho, fonte, exportar SRT/VTT/TXT/PDF,
 gerar MP4 e modo Telão (fullscreen).
 
 ## Exportar MP4
@@ -25,10 +25,12 @@ Feche a janela do programa para encerrar. O ffmpeg já vai embutido.
 - Windows: se o SmartScreen avisar, **Mais informações → Executar assim mesmo**.
 - Mac: primeira abertura com **botão direito → Abrir** (Gatekeeper).
 
-A primeira transcrição baixa o modelo Whisper escolhido (alguns minutos);
-depois fica em cache e funciona offline. **Qualidade alta** usa o modelo
-`medium` (~1,5 GB na 1ª vez, demora mais, acerta bem mais em português);
-**Rápida** usa o `small`.
+A primeira transcrição baixa o modelo Whisper escolhido (a tela mostra os
+MB baixados); depois fica em cache e funciona offline. O padrão é
+**Equilibrada** (`small`, ~500 MB na 1ª vez). **Qualidade alta** (`medium`,
+~1,5 GB) acerta mais em português, mas demora bem mais; **Rápida** (`base`)
+é a mais leve. O programa abre direto no navegador, sem janela preta de
+CMD/terminal (Windows e Mac); feche pelo botão **⏻ Encerrar**.
 
 ## Rodar pelo código
 
@@ -98,3 +100,19 @@ qualquer programa), mas a v0.5 ataca os erros tipo *basoura/barrendo*:
 - Telão: escolher saída HDMI externo, blackout, desligar telão, Esc; moderador no notebook
 - PDF bonito da letra transcrita
 - Botão Desenvolvedor e Encerrar; executável sem tela preta (log em Documentos/A_Media_Presenter_TP_Auto)
+
+## v0.6 — auditoria: fluido, estável, sem tela preta
+
+- **PDF corrigido**: música com acento no nome do arquivo fazia o download
+  falhar em silêncio (erro 500). Agora baixa com o nome certo e qualquer
+  erro aparece na tela.
+- **Sem JSON**: exportações são SRT / VTT / TXT / PDF / MP4.
+- **Sem tela preta**: subprocessos (ffmpeg) com `CREATE_NO_WINDOW` no
+  Windows + executável `--windowed --noconsole` (Windows e Mac).
+- **Mais rápido**: padrão Equilibrada (small) em vez de medium, modelo
+  pré-carregado em segundo plano com progresso de download em MB, import
+  preguiçoso (navegador abre rápido), threads de CPU, menos re-tentativas
+  de transcrição, upload com % de envio, uma transcrição por vez.
+- **Estável**: instância única (abrir de novo só mostra a janela que já
+  está aberta), encerramento limpo pelo botão ⏻ Encerrar, erros visíveis,
+  limite de 250 MB por arquivo, log em Documentos/A_Media_Presenter_TP_Auto.
