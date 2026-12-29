@@ -49,7 +49,7 @@ python app.py
 | `MAX_CHARS_PER_LINE` | `48` | Tamanho aproximado das linhas |
 | `PAUSE_THRESHOLD_S` | `0.55` | Silêncio (s) que força nova linha |
 
-## v0.3 — transcrição de música corrigida
+## v0.4 — transcrição de música corrigida
 - Sem filtro de voz (VAD) na 1ª passada: ele é feito para fala e apagava o
   canto com instrumentos (sobrava 1 palavra). Parâmetros de música:
   `condition_on_previous_text=False`, temperaturas de fallback, filtro de
@@ -61,3 +61,9 @@ python app.py
 - Transcrição em segundo plano com etapa, % e palavras encontradas.
 - Painel **Letra completa** (todas as linhas, clique para ir até ela),
   botões grandes **▶ Play** e **🎬 Gerar MP4 1080p**, passos 1-2-3 no topo.
+
+## Novidades v0.4
+- A-/A+ fonte (tela e telão)
+- Telão: escolher saída HDMI externo, blackout, desligar telão, Esc; moderador no notebook
+- PDF bonito da letra transcrita
+- Botão Desenvolvedor e Encerrar; executável sem tela preta (log em Documentos/A_Media_Presenter_TP_Auto)

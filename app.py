@@ -68,7 +68,7 @@ def _resource(name: str) -> Path:
 # Configuração
 # ---------------------------------------------------------------------------
 APP_NAME = "A Media Presenter TP — Auto"
-VERSION = "0.3"
+VERSION = "0.4"
 
 WHISPER_MODEL_SIZE = "small"   # base | small | medium | large-v3
 WHISPER_DEVICE = "cpu"
@@ -596,6 +596,68 @@ def export_json(job_id: str):
     )
 
 
+
+def _make_pdf(job) -> bytes:
+    """PDF bonito da transcrição: capa azul-preta, faixa teal, letra+tempos."""
+    from io import BytesIO
+    W,H=595,842; pages=[]; r=job["result"]; lines=r.get("lines") or []
+    def fonts():
+        bold,reg=_video_fonts(1.4); return bold,reg
+    bold,reg=fonts()
+    def new_page(first=False):
+        img=Image.new("RGB",(W,H),(10,13,19)); d=ImageDraw.Draw(img)
+        d.rectangle([0,0,14,H],fill=(0,224,198)); d.rectangle([14,0,W,54],fill=(13,20,32))
+        d.text((36,18),"SCHAID TECH",font=bold(20),fill=(0,224,198))
+        d.text((W-36,20),"A Media Presenter TP — Auto",font=reg(15),fill=(201,209,217),anchor="ra")
+        return img,d
+    img,d=new_page(True); y=92
+    try:
+        logo=Image.open(_resource("a_media_presenter_tp_logo.png")).convert("RGBA")
+        logo.thumbnail((300,150)); img.paste(logo,((W-logo.width)//2,y),logo); y+=logo.height+18
+    except Exception: pass
+    title=Path(job["filename"]).stem
+    d.text((W//2,y),title,font=_fit_font(d,title,bold,34,W-90),fill=(255,255,255),anchor="ma"); y+=52
+    d.text((W//2,y),"Letra transcrita automaticamente",font=reg(19),fill=(240,136,62),anchor="ma"); y+=34
+    dur=r.get("duration") or 0
+    meta=f"{len(lines)} linhas · idioma {r.get('language') or '?'} · {int(dur//60):02d}:{dur%60:04.1f}"
+    d.text((W//2,y),meta,font=reg(16),fill=(139,148,158),anchor="ma"); y+=46
+    d.rounded_rectangle([36,y,W-36,y+2],radius=1,fill=(0,224,198)); y+=26
+    for ln in lines:
+        # quebra texto
+        words=str(ln["text"]).split(); rows=[]; cur=""
+        for w in words:
+            t=(cur+" "+w).strip()
+            if d.textlength(t,font=reg(20))>W-170 and cur: rows.append(cur);cur=w
+            else: cur=t
+        if cur: rows.append(cur)
+        need=max(30,len(rows)*27)+10
+        if y+need>H-56:
+            pages.append(img); img,d=new_page(); y=84
+        st=float(ln.get("start",0)); ts=f"{int(st//60):02d}:{st%60:04.1f}"
+        d.rounded_rectangle([36,y,112,y+26],radius=7,fill=(18,60,58))
+        d.text((74,y+4),ts,font=bold(15),fill=(0,224,198),anchor="ma")
+        for row in rows:
+            d.text((128,y),row,font=reg(20),fill=(230,237,243)); y+=27
+        y+=10
+    d.text((W//2,H-38),"Alan Hércules Alves Ferreira · instagram.com/alan.coruja",font=reg(14),fill=(139,148,158),anchor="ma")
+    pages.append(img)
+    buf=BytesIO(); pages[0].save(buf,"PDF",save_all=True,append_images=pages[1:],resolution=150)
+    return buf.getvalue()
+
+@app.get("/api/export/{job_id}/pdf")
+def export_pdf(job_id: str):
+    job=JOBS.get(job_id)
+    if not job or not job.get("result"): raise HTTPException(404,"Job não encontrado")
+    return Response(content=_make_pdf(job),media_type="application/pdf",
+      headers={"Content-Disposition":f'attachment; filename="{Path(job["filename"]).stem}_letra.pdf"'})
+
+@app.get("/telao",response_class=HTMLResponse)
+def telao_page(): return TELA0_PAGE
+
+@app.post("/api/shutdown")
+def shutdown():
+    threading.Timer(0.4,lambda: os._exit(0)).start(); return {"ok":True}
+
 def _video_fonts(scale: float):
     paths=[("C:/Windows/Fonts/arialbd.ttf","C:/Windows/Fonts/arial.ttf"),
       ("/System/Library/Fonts/Supplemental/Arial Bold.ttf","/System/Library/Fonts/Supplemental/Arial.ttf"),
@@ -724,6 +786,37 @@ def get_video(job_id: str):
 # ---------------------------------------------------------------------------
 # Interface HTML
 # ---------------------------------------------------------------------------
+TELA0_PAGE = r"""<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>Telão — A Media Presenter TP</title>
+<style>:root{--font-scale:1}body{margin:0;background:#05070a;color:#8b949e;font-family:"Segoe UI",system-ui,sans-serif;overflow:hidden}
+#wrap{height:100vh;display:flex;align-items:center}#arrow{width:70px;text-align:center;font-size:2.6rem;color:#f0883e}
+#scroll{flex:1;overflow:hidden;height:100vh;mask-image:linear-gradient(to bottom,transparent,black 15%,black 85%,transparent)}
+#content{padding:45vh 30px;transition:transform .1s linear}.line{font-size:calc(2.3rem*var(--font-scale));line-height:1.5;text-align:center;padding:8px;border-radius:8px}
+.line.near{color:#c9d1d9;font-size:calc(2.4rem*var(--font-scale))}.line.current{color:#3fb950;background:rgba(63,185,80,.12);font-size:calc(2.7rem*var(--font-scale));font-weight:700}
+.line.past{color:#484f58}.kw.on{color:#d2a8ff;font-weight:700}
+#black{position:fixed;inset:0;background:#000;display:none;z-index:9}
+#hint{position:fixed;bottom:14px;left:0;right:0;text-align:center;color:#484f58;font-size:.9rem}</style></head>
+<body><div id="black"></div><div id="wrap"><div id="arrow">▶</div><div id="scroll"><div id="content"><div class="line current">Aguardando o moderador…</div></div></div></div>
+<div id="hint">Clique aqui para tela cheia · Esc sai do fullscreen</div>
+<script>
+let lines=[],karaoke=false;const bc=new BroadcastChannel("tp-auto-telao");
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;")}
+function render(){const c=document.getElementById("content");c.innerHTML=lines.map(ln=>
+ '<div class="line">'+(karaoke&&ln.words&&ln.words.length?ln.words.map(w=>'<span class="kw" data-ws="'+w.start+'" data-we="'+w.end+'">'+esc(w.word)+'</span>').join(" "):esc(ln.text))+'</div>').join("");}
+function show(t){if(!lines.length)return;let idx=0;lines.forEach((l,i)=>{if(l.start<=t)idx=i});
+ document.querySelectorAll(".line").forEach((el,i)=>{el.className="line"+(i===idx?" current":Math.abs(i-idx)===1?" near":i<idx?" past":"");
+  el.querySelectorAll(".kw").forEach(sp=>sp.classList.toggle("on",t>=+sp.dataset.ws&&t<+sp.dataset.we+.05));});
+ const cur=document.querySelectorAll(".line")[idx];if(cur){const y=cur.offsetTop-innerHeight/2+cur.offsetHeight/2;
+ document.getElementById("content").style.transform="translateY("+(-y)+"px)";}}
+bc.onmessage=e=>{const d=e.data;if(!d||d.type!=="state")return;
+ const changed=JSON.stringify(d.lines)!==JSON.stringify(lines)||d.karaoke!==karaoke;
+ lines=d.lines||[];karaoke=d.karaoke;document.documentElement.style.setProperty("--font-scale",d.fontScale||1);
+ document.getElementById("black").style.display=d.blackout?"block":"none";
+ if(changed)render();show(d.time||0);};
+bc.postMessage({type:"hello"});
+document.body.addEventListener("click",()=>{if(!document.fullscreenElement)document.documentElement.requestFullscreen().catch(()=>{})});
+document.addEventListener("keydown",e=>{if(e.code==="Escape"&&document.fullscreenElement)document.exitFullscreen();});
+</script></body></html>"""
+
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -734,7 +827,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   :root {
     --bg: #0d1117; --panel: #161b22; --border: #30363d; --text: #e6edf3;
     --dim: #8b949e; --accent: #238636; --accent2: #2ea043; --current: #3fb950;
-    --highlight: #58a6ff; --arrow: #f0883e; --danger: #da3633; --word: #d2a8ff;
+    --highlight: #58a6ff; --arrow: #f0883e; --danger: #da3633; --word: #d2a8ff; --font-scale: 1;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -813,15 +906,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
     padding: 42vh 16px; transition: transform 0.1s linear; will-change: transform;
   }
   .line {
-    font-size: 1.7rem; line-height: 1.5; padding: 8px 14px; margin: 3px 0;
+    font-size: calc(1.7rem * var(--font-scale)); line-height: 1.5; padding: 8px 14px; margin: 3px 0;
     border-radius: 8px; color: var(--dim);
     transition: color .15s, background .15s, transform .15s, font-size .15s;
     text-align: center; cursor: default;
   }
-  .line.near { color: #c9d1d9; font-size: 1.8rem; }
+  .line.near { color: #c9d1d9; font-size: calc(1.8rem * var(--font-scale)); }
   .line.current {
     color: var(--current); background: rgba(63,185,80,.12);
-    font-size: 2.05rem; font-weight: 600;
+    font-size: calc(2.05rem * var(--font-scale)); font-weight: 600;
   }
   .line.past { color: #484f58; }
   .line .kw { color: inherit; }
@@ -867,9 +960,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .features li { margin: 2px 0; }
   body.fs header, body.fs .status, body.fs .toolbar, body.fs .player, body.fs .edit-panel { display: none !important; }
-  body.fs .line { font-size: 2.3rem; }
-  body.fs .line.current { font-size: 2.7rem; }
-  body.fs .line.near { font-size: 2.4rem; }
+  body.fs .line { font-size: calc(2.3rem * var(--font-scale)); }
+  body.fs .line.current { font-size: calc(2.7rem * var(--font-scale)); }
+  body.fs .line.near { font-size: calc(2.4rem * var(--font-scale)); }
   .modal-bg {
     display: none; position: fixed; inset: 0; background: rgba(0,0,0,.65);
     z-index: 100; align-items: center; justify-content: center;
@@ -911,7 +1004,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <img src="/logo.png" alt="A Media Presenter TP" style="height:44px;width:auto" />
   <div>
     <h1>A Media Presenter TP — Auto</h1>
-    <div class="sub">MP3 → transcrição + teleprompter · v0.3</div>
+    <div class="sub">MP3 → transcrição + teleprompter · v0.4</div>
   </div>
   <div class="controls">
     <label class="btn primary" for="fileInput">Carregar áudio</label>
@@ -927,9 +1020,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </select>
     <button id="btnPlay" disabled>Play</button>
     <button id="btnStop" disabled>Stop</button>
-    <button id="btnFs" disabled title="Telão">Telao</button>
+    <select id="screenSelect" title="Saída do telão (HDMI)"><option value="">Telão: tela atual</option></select><button id="btnFs" disabled title="Abrir telão">📺 Telão</button><button id="btnBlackout" disabled title="Blackout do telão">⬛ Blackout</button><button id="btnCloseTelao" disabled title="Desligar telão">⏻ Desligar telão</button>
     <button id="btnEdit" disabled title="Editar linhas">Editar</button>
-    <button id="btnHelp" title="Atalhos">Ajuda</button>
+    <button id="btnHelp" title="Atalhos">Ajuda</button><button id="btnDev" title="Desenvolvedor">👨‍💻 Desenvolvedor</button><button id="btnQuit" title="Encerrar programa">⏻ Encerrar</button>
   </div>
 </header>
 
@@ -964,7 +1057,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <button id="btnExportSrt">SRT</button>
     <button id="btnExportVtt">VTT</button>
     <button id="btnExportTxt">TXT</button>
-    <button id="btnExportJson">JSON</button>
+    <button id="btnExportJson">JSON</button><button id="btnExportPdf">📄 PDF da letra</button>
     <button id="btnVideo" title="Gerar vídeo MP4 1920x1080 com áudio e letra sincronizada">🎬 Gerar MP4 1080p</button>
   </div>
 </div>
@@ -1059,6 +1152,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div class="modal-bg" id="devModal"><div class="modal" style="text-align:center">
+<img src="/logo.png" style="height:90px" alt="logo"/><h3>Desenvolvedor</h3>
+<p><strong style="color:#fff;font-size:1.05rem">Alan Hércules Alves Ferreira</strong><br/>SCHAID TECH · A Media Presenter TP — Auto v0.4</p>
+<p>📸 <a style="color:var(--highlight)" target="_blank" href="https://instagram.com/alan.coruja">instagram.com/alan.coruja</a><br/>
+🎵 <a style="color:var(--highlight)" target="_blank" href="https://tiktok.com/@alan.coruja">tiktok.com/@alan.coruja</a><br/>
+▶️ <a style="color:var(--highlight)" target="_blank" href="https://youtube.com/@aitech9558">youtube.com/@aitech9558</a></p>
+<div class="row"><button id="btnCloseDev" class="primary">Fechar</button></div></div></div>
 <script>
 (function () {
   const $ = (s) => document.querySelector(s);
@@ -1090,9 +1190,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   let isSeeking = false;
   let karaoke = false;
   let mirror = false;
-  let fontScale = 1;
+  let fontScale = parseFloat(localStorage.getItem('tpFontScale'))||1;
   let editMode = false;
-  let animId = null;
+  let animId = null; let telaoWin=null; let blackout=false;
+  const bc=("BroadcastChannel" in window)?new BroadcastChannel("tp-auto-telao"):null;
+  function broadcastState(){ if(!bc) return; bc.postMessage({type:"state",lines:lines,time:audio.currentTime||0,playing:!audio.paused,fontScale:fontScale,karaoke:karaoke,mirror:mirror,blackout:blackout,filename:jobId?document.querySelector("#status strong")?.textContent||"":""}); }
+  setInterval(broadcastState,250);
+  if(bc) bc.onmessage=(e)=>{ if(e.data&&e.data.type==="hello") broadcastState(); };
 
   function setStatus(msg, isError) {
     statusEl.innerHTML = msg;
@@ -1114,7 +1218,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
   }
   function enableUI(on) {
-    [btnPlay, btnStop, btnFs, btnEdit].forEach(b => b.disabled = !on);
+    [btnPlay, btnStop, btnFs, btnEdit,$('#btnBlackout'),$('#btnCloseTelao')].forEach(b => b.disabled = !on);
   }
 
   function setStep(n){[1,2,3].forEach(i=>$("#step"+i).classList.toggle("on",i===n));}
@@ -1223,7 +1327,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
   }
   function applyFontScale() {
-    tpContent.style.fontSize = fontScale + "em";
+    document.documentElement.style.setProperty("--font-scale",fontScale); localStorage.setItem("tpFontScale",fontScale); broadcastState(); updateHighlight(audio.currentTime||0);
   }
 
   function updateHighlight(t) {
@@ -1314,16 +1418,43 @@ HTML_PAGE = r"""<!DOCTYPE html>
   });
   audio.addEventListener("ended", () => { btnPlay.textContent="Play";$("#btnPlayBig").textContent="▶ Play"; });
 
-  btnFs.addEventListener("click", toggleFs);
-  function toggleFs() {
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen().catch(() => {});
-      document.body.classList.add("fs");
-    } else {
-      document.exitFullscreen();
-      document.body.classList.remove("fs");
-    }
+  async function listScreens(){
+    const sel=$("#screenSelect");
+    try{
+      if(!window.getScreenDetails) throw new Error("sem API");
+      const det=await window.getScreenDetails();
+      sel.innerHTML='<option value="">Telão: tela atual</option>';
+      det.screens.forEach((sc,i)=>{
+        const o=document.createElement("option"); o.value=i;
+        o.textContent=(sc.isPrimary?"🖥 Notebook: ":"📺 HDMI externo: ")+(sc.label||("Tela "+(i+1)))+" "+sc.width+"×"+sc.height;
+        if(!sc.isPrimary) o.selected=true;
+        sel.appendChild(o);
+      });
+      window._screens=det.screens;
+      setStatus(det.screens.length>1?"📺 "+det.screens.length+" telas encontradas — escolha a saída do telão e clique em 📺 Telão.":"Só a tela do notebook foi encontrada. Conecte o HDMI e clique em 📺 Telão de novo.");
+    }catch(e){ setStatus("Não consegui listar as telas (permissão do navegador). O telão abre na tela atual; arraste a janela para o HDMI e aperte F11/Esc."); }
   }
+  $("#screenSelect").addEventListener("focus",listScreens);
+  btnFs.addEventListener("click", toggleFs);
+  async function toggleFs() {
+    if(telaoWin && !telaoWin.closed){ telaoWin.focus(); return; }
+    if(!window._screens) await listScreens();
+    const sel=$("#screenSelect"); const sc=(window._screens||[])[parseInt(sel.value)];
+    let feat="popup=yes,width=1280,height=720";
+    if(sc) feat+=" ,left="+sc.availLeft+",top="+sc.availTop+",width="+sc.availWidth+",height="+sc.availHeight;
+    telaoWin=window.open("/telao","tpTelao",feat);
+    if(!telaoWin){ // fallback fullscreen nesta tela
+      document.documentElement.requestFullscreen().catch(()=>{}); document.body.classList.add("fs"); return;
+    }
+    setTimeout(()=>{ try{ telaoWin.moveTo(sc?sc.availLeft:0,sc?sc.availTop:0); telaoWin.resizeTo(sc?sc.availWidth:1280,sc?sc.availHeight:720);}catch(e){} broadcastState(); },600);
+    setStatus("📺 Telão aberto"+(sc&&!sc.isPrimary?" no HDMI externo":"")+" — você controla daqui (moderador). Esc fecha o fullscreen do telão.");
+  }
+  $("#btnBlackout").addEventListener("click",()=>{blackout=!blackout;$("#btnBlackout").textContent=blackout?"⬛ BLACKOUT ATIVO":"⬛ Blackout";$("#btnBlackout").style.background=blackout?"#da3633":"";broadcastState();});
+  $("#btnCloseTelao").addEventListener("click",()=>{ if(telaoWin&&!telaoWin.closed)telaoWin.close(); telaoWin=null; if(document.fullscreenElement)document.exitFullscreen(); document.body.classList.remove("fs"); setStatus("Telão desligado."); });
+  $("#btnDev").addEventListener("click",()=>$("#devModal").classList.add("show"));
+  $("#btnCloseDev").addEventListener("click",()=>$("#devModal").classList.remove("show"));
+  $("#btnQuit").addEventListener("click",async()=>{ if(confirm("Encerrar o A Media Presenter TP Auto?")){ await fetch("/api/shutdown",{method:"POST"}).catch(()=>{}); document.body.innerHTML="<div style='padding:60px;text-align:center;font-family:sans-serif'><h2>Programa encerrado. Pode fechar esta aba.</h2></div>"; }});
+  $("#btnExportPdf").addEventListener("click",()=>download("/api/export/"+jobId+"/pdf"));
   document.addEventListener("fullscreenchange", () => {
     if (!document.fullscreenElement) document.body.classList.remove("fs");
   });
@@ -1501,11 +1632,19 @@ def _free_port(start: int = 8765) -> int:
 
 
 if __name__ == "__main__":
+    # executável limpo (--windowed, sem tela preta): log em arquivo
+    try:
+        _logdir=Path.home()/"Documentos"/"A_Media_Presenter_TP_Auto"
+        _logdir.mkdir(parents=True,exist_ok=True)
+        _lf=open(_logdir/"tp_auto.log","a",encoding="utf-8",buffering=1)
+        sys.stdout=_lf; sys.stderr=_lf
+    except Exception:
+        pass
     import uvicorn
     port = _free_port(8765)
     url = f"http://127.0.0.1:{port}"
     print(f"\n{APP_NAME} v{VERSION}")
     print(f"Abrindo no navegador: {url}")
-    print("Feche esta janela para encerrar o programa.\n")
+    print("Use o botão Encerrar na página para fechar o programa.\n")
     threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")

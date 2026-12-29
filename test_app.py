@@ -95,3 +95,17 @@ try:
 finally:
     tp._run_whisper, tp.get_model = orig_run, orig_model
 print("OK v0.3: status assíncrono, UI letra completa/Play/MP4, fallback pós-'You'", calls)
+
+def test_v04():
+    from fastapi.testclient import TestClient
+    import app as A
+    c=TestClient(A.app)
+    html=c.get("/").text
+    for needle in ["btnBlackout","Desligar telão","screenSelect","getScreenDetails","btnExportPdf","btnDev","Desenvolvedor","btnQuit","--font-scale","BroadcastChannel"]:
+        assert needle in html, needle
+    assert "calc(1.7rem * var(--font-scale))" in html
+    assert c.get("/telao").status_code==200 and "BroadcastChannel" in c.get("/telao").text
+    A.JOBS["pdfjob"]={"filename":"musica.mp3","audio_path":"x","audio_ext":".mp3","result":{"language":"pt","duration":65,"lines":[{"text":"linha um da letra","start":0,"end":2,"words":[]},{"text":"linha dois","start":3,"end":5,"words":[]}],"words":[],"text":"linha um linha dois"}}
+    r=c.get("/api/export/pdfjob/pdf"); assert r.status_code==200 and r.content[:4]==b"%PDF", r.status_code
+    print("v0.4 OK")
+test_v04()
