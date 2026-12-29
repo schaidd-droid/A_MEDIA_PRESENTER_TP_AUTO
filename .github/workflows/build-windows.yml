@@ -17,7 +17,7 @@ jobs:
           pip install -r requirements.txt pyinstaller
       - name: Build executable
         run: >
-          python -m PyInstaller --noconfirm --onefile --console
+          python -m PyInstaller --noconfirm --onefile --windowed
           --name "A_Media_Presenter_TP_Auto"
           --icon logo.ico
           --add-data "a_media_presenter_tp_logo.png;."
