@@ -45,6 +45,15 @@ mp4 = pathlib.Path(tp.VIDEO_DIR) / "teste_mp4.mp4"
 info = subprocess.run([tp.FFMPEG_EXE, "-i", str(mp4)], capture_output=True, text=True).stderr
 assert "1920x1080" in info and "h264" in info and "aac" in info, info
 print("OK MP4:", mp4.stat().st_size, "bytes", [l.strip() for l in info.splitlines() if "Stream" in l])
+# v0.4.1: canto superior esquerdo do MP4 final limpo (sem nome do programa)
+frame = pathlib.Path(tp.VIDEO_DIR) / "teste_mp4_frame.png"
+subprocess.run([tp.FFMPEG_EXE, "-y", "-ss", "0.5", "-i", str(mp4), "-frames:v", "1", str(frame)],
+               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+from PIL import Image
+corner = Image.open(frame).convert("RGB").crop((0, 0, 800, 110))
+bright = sum(1 for px in corner.getdata() if max(px) > 60)
+assert bright == 0, f"canto superior esquerdo com {bright} pixels claros (nome do programa?)"
+print("OK v0.4.1 MP4 sem nome no canto superior esquerdo; UI/logo mantidos")
 
 # --- Regressão metadata_errors: decodificação sem PyAV + pin av<19 ---
 arr = tp._load_audio_16k(str(audio))

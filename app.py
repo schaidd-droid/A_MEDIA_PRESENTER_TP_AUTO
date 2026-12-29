@@ -68,7 +68,7 @@ def _resource(name: str) -> Path:
 # Configuração
 # ---------------------------------------------------------------------------
 APP_NAME = "A Media Presenter TP — Auto"
-VERSION = "0.4"
+VERSION = "0.4.1"
 
 WHISPER_MODEL_SIZE = "small"   # base | small | medium | large-v3
 WHISPER_DEVICE = "cpu"
@@ -707,7 +707,7 @@ def _render_video(job_id: str, width: int, height: int, fps: int) -> None:
                 if 0<remain<0.5:
                     x=1-remain/0.5; frac=cur+x*x*(3-2*x)
             img=Image.new("RGB",(width,height),(10,12,18)); draw=ImageDraw.Draw(img)
-            draw.text((int(48*scale),int(34*scale)),"A Media Presenter TP",(255,255,255),font=bold(34))
+            # MP4 final limpo: sem nome do programa no canto superior esquerdo
             # seta lateral
             ay=cy; draw.polygon([(int(38*scale),ay-int(24*scale)),(int(38*scale),ay+int(24*scale)),(int(82*scale),ay)],fill=(240,136,62))
             for i,ln in enumerate(lines):
@@ -1004,7 +1004,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <img src="/logo.png" alt="A Media Presenter TP" style="height:44px;width:auto" />
   <div>
     <h1>A Media Presenter TP — Auto</h1>
-    <div class="sub">MP3 → transcrição + teleprompter · v0.4</div>
+    <div class="sub">MP3 → transcrição + teleprompter · v0.4.1</div>
   </div>
   <div class="controls">
     <label class="btn primary" for="fileInput">Carregar áudio</label>
@@ -1154,7 +1154,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <div class="modal-bg" id="devModal"><div class="modal" style="text-align:center">
 <img src="/logo.png" style="height:90px" alt="logo"/><h3>Desenvolvedor</h3>
-<p><strong style="color:#fff;font-size:1.05rem">Alan Hércules Alves Ferreira</strong><br/>SCHAID TECH · A Media Presenter TP — Auto v0.4</p>
+<p><strong style="color:#fff;font-size:1.05rem">Alan Hércules Alves Ferreira</strong><br/>SCHAID TECH · A Media Presenter TP — Auto v0.4.1</p>
 <p>📸 <a style="color:var(--highlight)" target="_blank" href="https://instagram.com/alan.coruja">instagram.com/alan.coruja</a><br/>
 🎵 <a style="color:var(--highlight)" target="_blank" href="https://tiktok.com/@alan.coruja">tiktok.com/@alan.coruja</a><br/>
 ▶️ <a style="color:var(--highlight)" target="_blank" href="https://youtube.com/@aitech9558">youtube.com/@aitech9558</a></p>

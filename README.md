@@ -49,6 +49,10 @@ python app.py
 | `MAX_CHARS_PER_LINE` | `48` | Tamanho aproximado das linhas |
 | `PAUSE_THRESHOLD_S` | `0.55` | Silêncio (s) que força nova linha |
 
+## v0.4.1
+
+- MP4 final exportado sem o nome do programa no canto superior esquerdo (UI e logo mantidos).
+
 ## v0.4 — transcrição de música corrigida
 - Sem filtro de voz (VAD) na 1ª passada: ele é feito para fala e apagava o
   canto com instrumentos (sobrava 1 palavra). Parâmetros de música:
