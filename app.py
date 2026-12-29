@@ -28,6 +28,7 @@ import sys
 import webbrowser
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -67,7 +68,7 @@ def _resource(name: str) -> Path:
 # Configuração
 # ---------------------------------------------------------------------------
 APP_NAME = "A Media Presenter TP — Auto"
-VERSION = "0.2"
+VERSION = "0.3"
 
 WHISPER_MODEL_SIZE = "small"   # base | small | medium | large-v3
 WHISPER_DEVICE = "cpu"
@@ -128,43 +129,97 @@ def _load_audio_16k(path: str) -> "np.ndarray":
     return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
-def transcribe_audio(path: str, language: str | None = None) -> dict:
-    model = get_model()
-    audio = _load_audio_16k(path)
-    segments, info = model.transcribe(
-        audio,
-        language=language,
-        word_timestamps=True,
-        vad_filter=True,
-        vad_parameters=dict(min_silence_duration_ms=300),
-        beam_size=5,
-    )
+def _segment_words(seg):
+    out=[]
+    for w in (seg.words or []):
+        word=(w.word or "").strip()
+        if word:
+            out.append({"word":word,"start":round(float(w.start),3),
+                        "end":round(max(float(w.end),float(w.start)+0.05),3)})
+    return out
 
-    words: list[dict] = []
-    full_text_parts: list[str] = []
+def _run_whisper(model,audio,language,vad,progress_cb,stage):
+    """Uma passada do Whisper com parâmetros p/ MÚSICA (canto+instrumentos)."""
+    kw=dict(language=language,word_timestamps=True,beam_size=5,best_of=5,
+            temperature=[0.0,0.2,0.4,0.6,0.8,1.0],
+            condition_on_previous_text=False,   # evita loop/alucinação em refrão
+            compression_ratio_threshold=2.4,log_prob_threshold=-1.0,
+            no_speech_threshold=0.6,hallucination_silence_threshold=2.0)
+    if vad:
+        kw.update(vad_filter=True,vad_parameters=dict(
+            threshold=0.25,min_speech_duration_ms=100,
+            min_silence_duration_ms=500,speech_pad_ms=400))
+    else:
+        kw.update(vad_filter=False)
+    segments,info=model.transcribe(audio,**kw)
+    words=[];parts=[];dur=float(info.duration or 0) or (len(audio)/16000.0)
+    prev_text="";prev_end=-9.0
+    for seg in segments:  # gerador: progresso real pelo tempo já processado
+        text=(seg.text or "").strip()
+        # descarta alucinação típica de trecho instrumental
+        if text and float(getattr(seg,"no_speech_prob",0) or 0)>0.85 \
+           and float(getattr(seg,"avg_logprob",0) or 0)<-0.8:
+            continue
+        if text and text.lower()==prev_text and float(seg.start)-prev_end<0.8:
+            continue  # repetição colada = loop, não refrão
+        sw=_segment_words(seg)
+        if sw:
+            words.extend(sw);parts.append(text)
+            prev_text=text.lower();prev_end=float(seg.end)
+        if progress_cb and dur>0:
+            progress_cb(stage,min(99,int(100*float(seg.end)/dur)),len(words))
+    return words," ".join(parts).strip(),info
 
-    for seg in segments:
-        full_text_parts.append(seg.text.strip())
-        if seg.words:
-            for w in seg.words:
-                word = (w.word or "").strip()
-                if not word:
-                    continue
-                words.append({
-                    "word": word,
-                    "start": round(float(w.start), 3),
-                    "end": round(float(w.end), 3),
-                })
+def _quality(words,duration):
+    if not words or not duration: return 0.0
+    span=max(0.0,words[-1]["end"]-words[0]["start"])
+    return len(words)/max(duration,1.0) + 0.5*(span/duration)
 
-    lines = group_words_into_lines(words)
-    return {
-        "text": " ".join(full_text_parts).strip(),
-        "language": info.language,
-        "language_probability": round(float(info.language_probability), 3),
-        "duration": round(float(info.duration), 3) if info.duration else None,
-        "words": words,
-        "lines": lines,
-    }
+def transcribe_audio(path: str, language: str | None = None, progress_cb=None) -> dict:
+    """Música primeiro SEM VAD: o VAD (feito p/ fala) apaga canto com
+    instrumentos e sobra 1 palavra (caso real: só 'You' numa música de
+    2:40). Se vier pouca palavra, tenta VAD frouxo e, no Auto, pt/en."""
+    if progress_cb: progress_cb("Carregando modelo Whisper (1ª vez baixa o modelo)…",0,0)
+    model=get_model()
+    if progress_cb: progress_cb("Preparando áudio…",2,0)
+    audio=_load_audio_16k(path)
+    peak=float(abs(audio).max()) if len(audio) else 0.0
+    if 0.01<peak<0.9: audio=(audio*(0.95/peak)).astype("float32")  # voz baixa
+    duration=len(audio)/16000.0
+    attempts=[]
+    def attempt(lang,vad,label):
+        if progress_cb: progress_cb(label,3,0)
+        w,t,info=_run_whisper(model,audio,lang,vad,progress_cb,label)
+        attempts.append({"modo":label,"palavras":len(w),
+                         "idioma":getattr(info,"language",lang)})
+        return w,t,info
+    words,text,info=attempt(language,False,"Transcrevendo a música…")
+    # canto costuma ter >0,35 palavra/s; abaixo disso algo foi apagado
+    poor=len(words)<max(15,duration*0.35)
+    if poor:
+        w2,t2,i2=attempt(language,True,"Poucas palavras — tentando de novo (filtro de voz frouxo)…")
+        if _quality(w2,duration)>_quality(words,duration): words,text,info=w2,t2,i2
+    if len(words)<max(15,duration*0.35) and not language:
+        for lang in ("pt","en"):
+            if getattr(info,"language",None)==lang and attempts[-1]["palavras"]==len(words):
+                continue
+            w2,t2,i2=attempt(lang,False,f"Poucas palavras — tentando em {'português' if lang=='pt' else 'inglês'}…")
+            if _quality(w2,duration)>_quality(words,duration): words,text,info=w2,t2,i2
+            if len(words)>=max(15,duration*0.35): break
+    lines=group_words_into_lines(words)
+    warning=None
+    if len(words)<15:
+        warning=("⚠️ Pouquíssimas palavras reconhecidas. Escolha o idioma da "
+                 "música no seletor (Português/English) e clique em "
+                 "“Transcrever de novo”. Se a voz estiver muito baixa ou "
+                 "só houver instrumental, o Whisper não tem o que transcrever.")
+    elif len(words)<duration*0.35:
+        warning=("⚠️ Poucas palavras para o tamanho da música — confira se o "
+                 "idioma escolhido está certo ou transcreva de novo.")
+    return {"text":text,"language":getattr(info,"language",language),
+            "language_probability":round(float(getattr(info,"language_probability",0) or 0),3),
+            "duration":round(duration,3),"words":words,"lines":lines,
+            "warning":warning,"attempts":attempts}
 
 
 def group_words_into_lines(
@@ -202,6 +257,8 @@ def group_words_into_lines(
         if current and gap >= pause_s:
             flush()
 
+        if current and (w["end"] - current[0]["start"]) > 7.0:
+            flush()
         tentative = current_chars + 1 + len(word)
         if current and tentative > max_chars:
             flush()
@@ -220,6 +277,7 @@ def group_words_into_lines(
             if (
                 merged
                 and len(ln["text"].split()) < MIN_WORDS_PER_LINE
+                and (ln["start"] - merged[-1]["end"]) < 1.2
                 and (len(merged[-1]["text"]) + 1 + len(ln["text"])) <= max_chars + 12
             ):
                 prev = merged[-1]
@@ -300,6 +358,36 @@ def index():
     return HTML_PAGE
 
 
+def _transcribe_job(job_id: str, analyze_path: str, language, max_chars, pause_s):
+    job=JOBS[job_id]; t0=time.time()
+    def cb(stage,pct,nwords):
+        job.update(status="transcribing",stage=stage,progress=pct,
+                   words_found=nwords,elapsed=round(time.time()-t0,1))
+    try:
+        result=transcribe_audio(analyze_path,language=language or None,progress_cb=cb)
+        result["lines"]=group_words_into_lines(result["words"],max_chars=max_chars,pause_s=pause_s)
+        job.update(result=result,status="done",stage="Pronto",progress=100,
+                   elapsed=round(time.time()-t0,1))
+    except Exception as e:
+        job.update(status="error",stage="Erro na transcrição",error=str(e),
+                   elapsed=round(time.time()-t0,1))
+
+def _job_payload(job_id: str) -> dict:
+    job=JOBS[job_id]; r=job.get("result") or {}
+    return {"job_id":job_id,"filename":job["filename"],
+            "status":job.get("status","done"),"stage":job.get("stage",""),
+            "progress":job.get("progress",100 if r else 0),
+            "words_found":job.get("words_found",len(r.get("words") or [])),
+            "elapsed":job.get("elapsed"),"error":job.get("error"),
+            "language":r.get("language"),
+            "language_probability":r.get("language_probability"),
+            "duration":r.get("duration"),
+            "line_count":len(r.get("lines") or []),
+            "word_count":len(r.get("words") or []),
+            "lines":r.get("lines") or [],"words":r.get("words") or [],
+            "text":r.get("text",""),"warning":r.get("warning"),
+            "attempts":r.get("attempts") or []}
+
 @app.post("/api/upload")
 async def upload(
     file: UploadFile = File(...),
@@ -309,57 +397,48 @@ async def upload(
 ):
     if not file.filename:
         raise HTTPException(400, "Arquivo sem nome")
-
     ext = Path(file.filename).suffix.lower()
     if ext not in {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".webm"}:
         raise HTTPException(400, f"Formato não suportado: {ext}")
-
     job_id = str(uuid.uuid4())[:12]
     save_path = UPLOAD_DIR / f"{job_id}{ext}"
     content = await file.read()
     if len(content) < 1000:
         raise HTTPException(400, "Arquivo muito pequeno ou inválido")
     save_path.write_bytes(content)
+    JOBS[job_id] = {"audio_path": str(save_path), "audio_ext": ext,
+                    "result": None, "filename": file.filename,
+                    "max_chars": max_chars, "pause_s": pause_s,
+                    "status": "transcribing", "stage": "Recebendo a música…",
+                    "progress": 0, "words_found": 0, "error": None}
+    # transcrição em segundo plano: a tela mostra etapa/%/tempo (antes a
+    # requisição ficava bloqueada minutos e a tela parecia estática)
+    threading.Thread(target=_transcribe_job,
+                     args=(job_id, str(save_path), language, max_chars, pause_s),
+                     daemon=True).start()
+    return _job_payload(job_id)
 
-    analyze_path = str(save_path)
-    if ext != ".wav":
-        try:
-            audio = AudioSegment.from_file(str(save_path))
-            wav_path = UPLOAD_DIR / f"{job_id}.wav"
-            audio.set_channels(1).set_frame_rate(16000).export(str(wav_path), format="wav")
-            analyze_path = str(wav_path)
-        except Exception as e:
-            print(f"[TP] Conversão pydub: {e}")
+@app.get("/api/job/{job_id}/status")
+def job_status(job_id: str):
+    if job_id not in JOBS:
+        raise HTTPException(404, "Job não encontrado")
+    return _job_payload(job_id)
 
-    try:
-        result = transcribe_audio(analyze_path, language=language or None)
-        result["lines"] = group_words_into_lines(
-            result["words"], max_chars=max_chars, pause_s=pause_s
-        )
-    except Exception as e:
-        raise HTTPException(500, f"Falha na transcrição: {e}")
-
-    JOBS[job_id] = {
-        "audio_path": str(save_path),
-        "audio_ext": ext,
-        "result": result,
-        "filename": file.filename,
-        "max_chars": max_chars,
-        "pause_s": pause_s,
-    }
-
-    return {
-        "job_id": job_id,
-        "filename": file.filename,
-        "language": result["language"],
-        "language_probability": result["language_probability"],
-        "duration": result["duration"],
-        "line_count": len(result["lines"]),
-        "word_count": len(result["words"]),
-        "lines": result["lines"],
-        "words": result["words"],
-        "text": result["text"],
-    }
+@app.post("/api/job/{job_id}/retranscribe")
+async def retranscribe(job_id: str, payload: dict | None = None):
+    job=JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job não encontrado")
+    if job.get("status")=="transcribing":
+        return _job_payload(job_id)
+    language=(payload or {}).get("language") or None
+    job.update(status="transcribing",stage="Transcrevendo de novo…",
+               progress=0,words_found=0,error=None)
+    threading.Thread(target=_transcribe_job,
+                     args=(job_id, job["audio_path"], language,
+                           job.get("max_chars",48), job.get("pause_s",0.55)),
+                     daemon=True).start()
+    return _job_payload(job_id)
 
 
 @app.get("/api/audio/{job_id}")
@@ -383,6 +462,8 @@ def get_job(job_id: str):
     job = JOBS.get(job_id)
     if not job:
         raise HTTPException(404, "Job não encontrado")
+    if not job.get("result"):
+        return _job_payload(job_id)
     r = job["result"]
     return {
         "job_id": job_id,
@@ -801,6 +882,28 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .modal h3 { margin-bottom: 12px; color: var(--highlight); }
   .modal p { font-size: 0.88rem; color: var(--dim); margin-bottom: 12px; line-height: 1.45; }
   .modal .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+  .steps { display:flex; gap:8px; padding:8px 18px; background:#0a0e14;
+    border-bottom:1px solid var(--border); flex-wrap:wrap; font-size:.85rem; }
+  .steps span { padding:5px 12px; border:1px solid var(--border); border-radius:999px; color:var(--dim); }
+  .steps span.on { color:#fff; border-color:var(--accent2); background:rgba(46,160,67,.18); font-weight:700; }
+  button.big { font-size:1rem; padding:10px 22px; border-radius:8px; font-weight:700; }
+  button.mp4 { background:#9e6a03; border-color:#d29922; color:#fff; }
+  button.mp4:hover { background:#bb8009; }
+  .lyrics-panel { display:none; width:320px; background:var(--panel);
+    border-left:1px solid var(--border); flex-direction:column; flex-shrink:0; }
+  .lyrics-panel.visible { display:flex; }
+  .lyrics-panel h3 { padding:10px 14px; font-size:.9rem; color:var(--highlight);
+    border-bottom:1px solid var(--border); }
+  .lyrics-list { flex:1; overflow-y:auto; padding:8px; }
+  .lyric-row { padding:7px 9px; border-radius:6px; cursor:pointer; font-size:.92rem;
+    color:var(--dim); display:flex; gap:8px; }
+  .lyric-row:hover { background:#21262d; color:var(--text); }
+  .lyric-row.current { background:rgba(63,185,80,.16); color:var(--current); font-weight:700; }
+  .lyric-row .lt { font-family:Consolas,monospace; font-size:.75rem; padding-top:2px; flex-shrink:0; }
+  .warn { background:rgba(210,153,34,.15); border:1px solid #d29922; color:#e3b341;
+    padding:10px 18px; font-size:.88rem; display:none; }
+  .prog { height:10px; background:#21262d; border-radius:6px; overflow:hidden; width:min(520px,90%); }
+  .prog > div { height:100%; background:var(--accent2); width:0%; transition:width .4s; }
 </style>
 </head>
 <body>
@@ -808,7 +911,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <img src="/logo.png" alt="A Media Presenter TP" style="height:44px;width:auto" />
   <div>
     <h1>A Media Presenter TP — Auto</h1>
-    <div class="sub">MP3 → transcrição + teleprompter · v0.2</div>
+    <div class="sub">MP3 → transcrição + teleprompter · v0.3</div>
   </div>
   <div class="controls">
     <label class="btn primary" for="fileInput">Carregar áudio</label>
@@ -831,6 +934,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </header>
 
 <div class="status" id="status">Pronto. Carregue um MP3 (ou WAV, OGG, FLAC…).</div>
+<div class="steps"><span id="step1" class="on">1 · Carregar a música</span><span id="step2">2 · Transcrição automática</span><span id="step3">3 · ▶ Play e 🎬 Gerar MP4</span></div>
+<div class="warn" id="warnBox"></div>
 
 <div class="toolbar" id="toolbar">
   <div class="group">
@@ -867,6 +972,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <main>
   <div class="player" id="playerBar">
     <audio id="audio"></audio>
+    <button id="btnPlayBig" class="primary big">▶ Play</button>
+    <button id="btnVideoBig" class="mp4 big">🎬 Gerar MP4 1080p</button>
+    <button id="btnRetranscribe" title="Transcrever de novo com o idioma selecionado acima">↻ Transcrever de novo</button>
     <span class="time" id="timeLabel">00:00.0 / 00:00.0</span>
     <input type="range" class="seek" id="seek" min="0" max="1000" value="0" step="1" />
     <span class="speed-label">Vel.</span>
@@ -885,6 +993,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="tp-scroll" id="tpScroll">
         <div class="tp-content" id="tpContent"></div>
       </div>
+    </div>
+
+    <div class="lyrics-panel" id="lyricsPanel">
+      <h3>Letra completa — clique numa linha para ir até ela</h3>
+      <div class="lyrics-list" id="lyricsList"></div>
     </div>
 
     <div class="edit-panel" id="editPanel">
@@ -917,8 +1030,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="empty" id="loadingState" style="display:none">
     <div class="spinner"></div>
-    <h2>Transcrevendo…</h2>
-    <p class="hint">Pode levar de 30s a alguns minutos conforme o tamanho da música e o modelo.</p>
+    <h2 id="loadStage">Transcrevendo…</h2>
+    <div class="prog"><div id="loadBar"></div></div>
+    <p class="hint" id="loadInfo">Pode levar de 30s a alguns minutos. Não feche esta janela.</p>
   </div>
 </main>
 
@@ -1003,55 +1117,88 @@ HTML_PAGE = r"""<!DOCTYPE html>
     [btnPlay, btnStop, btnFs, btnEdit].forEach(b => b.disabled = !on);
   }
 
-  fileInput.addEventListener("change", async () => {
-    const file = fileInput.files[0];
-    if (!file) return;
-    showLoading(true);
-    setStatus("Enviando e transcrevendo <strong>" + file.name + "</strong>…");
-    enableUI(false);
-    const fd = new FormData();
-    fd.append("file", file);
-    const lang = langSelect.value;
-    const maxChars = $("#maxChars").value || 48;
-    const pauseS = $("#pauseS").value || 0.55;
-    let url = "/api/upload?max_chars=" + maxChars + "&pause_s=" + pauseS;
-    if (lang) url += "&language=" + encodeURIComponent(lang);
-    try {
-      const res = await fetch(url, { method: "POST", body: fd });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || res.statusText);
-      }
-      const data = await res.json();
-      jobId = data.job_id;
-      lines = data.lines || [];
-      duration = data.duration || 0;
-      audio.src = "/api/audio/" + jobId;
-      audio.load();
-      seek.max = Math.max(1, Math.floor(duration * 10));
-      seek.value = 0;
-      renderLines();
-      showLoading(false);
-      tpWrap.classList.add("visible");
-      playerBar.classList.add("visible");
-      toolbar.classList.add("visible");
-      emptyState.style.display = "none";
-      enableUI(true);
-      setStatus(
-        "Pronto — <strong>" + data.filename + "</strong> · " +
-        lines.length + " linhas · " + (data.word_count || 0) + " palavras · " +
-        "idioma: " + (data.language || "?") +
-        " (" + Math.round((data.language_probability || 0) * 100) + "%) · " +
-        fmt(duration)
-      );
-    } catch (e) {
-      showLoading(false);
-      emptyState.style.display = "flex";
-      setStatus("Erro: " + e.message, true);
-    } finally {
-      fileInput.value = "";
+  function setStep(n){[1,2,3].forEach(i=>$("#step"+i).classList.toggle("on",i===n));}
+  async function pollJob(id){
+    while(true){
+      const res=await fetch("/api/job/"+id+"/status");
+      if(!res.ok) throw new Error("Falha ao consultar a transcrição");
+      const st=await res.json();
+      if(st.status==="done") return st;
+      if(st.status==="error") throw new Error(st.error||"Falha na transcrição");
+      $("#loadStage").textContent=st.stage||"Transcrevendo…";
+      $("#loadBar").style.width=(st.progress||0)+"%";
+      $("#loadInfo").textContent=(st.progress||0)+"% · "+(st.words_found||0)+
+        " palavras encontradas · "+Math.round(st.elapsed||0)+"s — não feche esta janela.";
+      setStatus((st.stage||"Transcrevendo…")+" <strong>"+(st.progress||0)+"%</strong>");
+      await new Promise(r=>setTimeout(r,700));
     }
+  }
+  function showResult(data){
+      jobId=data.job_id; lines=data.lines||[]; duration=data.duration||0;
+      audio.src="/api/audio/"+jobId; audio.load();
+      seek.max=Math.max(1,Math.floor(duration*10)); seek.value=0;
+      renderLines(); renderLyrics();
+      showLoading(false);
+      tpWrap.classList.add("visible"); playerBar.classList.add("visible");
+      toolbar.classList.add("visible"); $("#lyricsPanel").classList.add("visible");
+      emptyState.style.display="none"; enableUI(true); setStep(3);
+      const wb=$("#warnBox");
+      if(data.warning){wb.textContent=data.warning;wb.style.display="block";}
+      else wb.style.display="none";
+      setStatus("✅ Pronto — <strong>"+data.filename+"</strong> · "+
+        lines.length+" linhas · "+(data.word_count||0)+" palavras · idioma: "+
+        (data.language||"?")+" · "+fmt(duration)+
+        " — clique em <strong>▶ Play</strong> ou em <strong>🎬 Gerar MP4 1080p</strong>.");
+  }
+  fileInput.addEventListener("change", async () => {
+    const file=fileInput.files[0]; if(!file) return;
+    showLoading(true); setStep(2); enableUI(false);
+    $("#loadStage").textContent="Enviando a música…"; $("#loadBar").style.width="0%";
+    setStatus("Enviando <strong>"+file.name+"</strong>…");
+    const fd=new FormData(); fd.append("file",file);
+    const lang=langSelect.value;
+    let url="/api/upload?max_chars="+($("#maxChars").value||48)+"&pause_s="+($("#pauseS").value||0.55);
+    if(lang) url+="&language="+encodeURIComponent(lang);
+    try{
+      const res=await fetch(url,{method:"POST",body:fd});
+      if(!res.ok){const e=await res.json().catch(()=>({}));throw new Error(e.detail||res.statusText);}
+      const started=await res.json();
+      showResult(await pollJob(started.job_id));
+    }catch(e){
+      showLoading(false); emptyState.style.display="flex"; setStep(1);
+      setStatus("Erro: "+e.message,true);
+    }finally{fileInput.value="";}
   });
+  $("#btnRetranscribe").addEventListener("click",async()=>{
+    if(!jobId) return;
+    showLoading(true); setStep(2);
+    try{
+      const res=await fetch("/api/job/"+jobId+"/retranscribe",{method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({language:langSelect.value||null})});
+      if(!res.ok) throw new Error("Falha ao retranscrever");
+      showResult(await pollJob(jobId));
+    }catch(e){showLoading(false);setStatus("Erro: "+e.message,true);}
+  });
+  function renderLyrics(){
+    const list=$("#lyricsList"); list.innerHTML="";
+    if(!lines.length){
+      list.innerHTML='<div class="lyric-row">Nenhuma linha reconhecida — escolha o idioma acima e clique em ↻ Transcrever de novo.</div>';
+      return;
+    }
+    lines.forEach((ln,i)=>{
+      const row=document.createElement("div");
+      row.className="lyric-row"; row.dataset.idx=i;
+      row.innerHTML='<span class="lt">'+fmt(ln.start)+'</span><span>'+escapeHtml(ln.text)+'</span>';
+      row.title="Ir para esta linha e tocar";
+      row.addEventListener("click",()=>{
+        audio.currentTime=ln.start; updateHighlight(ln.start);
+        audio.play(); btnPlay.textContent="Pause";$("#btnPlayBig").textContent="⏸ Pause";
+        if(!animId) animId=requestAnimationFrame(tick);
+      });
+      list.appendChild(row);
+    });
+  }
 
   function renderLines() {
     tpContent.innerHTML = "";
@@ -1113,6 +1260,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         tpContent.querySelectorAll(".line").forEach(l => { l.style.transform = ""; });
       }
     }
+    if(idx!==currentIdx){
+      document.querySelectorAll(".lyric-row").forEach((r,i)=>{
+        r.classList.toggle("current",i===idx);
+        if(i===idx) r.scrollIntoView({block:"nearest",behavior:"smooth"});
+      });
+    }
     currentIdx = idx;
   }
 
@@ -1125,20 +1278,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
     animId = requestAnimationFrame(tick);
   }
 
+  $("#btnPlayBig").addEventListener("click",()=>btnPlay.click());
+  $("#btnVideoBig").addEventListener("click",()=>$("#btnVideo").click());
   btnPlay.addEventListener("click", () => {
     if (audio.paused) {
       audio.play();
-      btnPlay.textContent = "Pause";
+      btnPlay.textContent="Pause";$("#btnPlayBig").textContent="⏸ Pause";
       if (!animId) animId = requestAnimationFrame(tick);
     } else {
       audio.pause();
-      btnPlay.textContent = "Play";
+      btnPlay.textContent="Play";$("#btnPlayBig").textContent="▶ Play";
     }
   });
   btnStop.addEventListener("click", () => {
     audio.pause();
     audio.currentTime = 0;
-    btnPlay.textContent = "Play";
+    btnPlay.textContent="Play";$("#btnPlayBig").textContent="▶ Play";
     seek.value = 0;
     timeLabel.textContent = "00:00.0 / " + fmt(duration);
     updateHighlight(0);
@@ -1157,7 +1312,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   speedSelect.addEventListener("change", () => {
     audio.playbackRate = parseFloat(speedSelect.value) || 1;
   });
-  audio.addEventListener("ended", () => { btnPlay.textContent = "Play"; });
+  audio.addEventListener("ended", () => { btnPlay.textContent="Play";$("#btnPlayBig").textContent="▶ Play"; });
 
   btnFs.addEventListener("click", toggleFs);
   function toggleFs() {
@@ -1217,7 +1372,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (!res.ok) { setStatus("Falha ao reagrupar", true); return; }
     const data = await res.json();
     lines = data.lines;
-    renderLines();
+    renderLines(); renderLyrics();
     setStatus("Reagrupado: " + data.line_count + " linhas.");
   });
 
@@ -1302,7 +1457,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     });
     if (!res.ok) { setStatus("Falha ao salvar edição", true); return; }
     lines = newLines;
-    renderLines();
+    renderLines(); renderLyrics();
     setStatus("Linhas atualizadas (" + lines.length + ").");
   });
 

@@ -48,3 +48,16 @@ python app.py
 | `WHISPER_COMPUTE` | `"int8"` | `int8` (CPU) ou `float16` (GPU) |
 | `MAX_CHARS_PER_LINE` | `48` | Tamanho aproximado das linhas |
 | `PAUSE_THRESHOLD_S` | `0.55` | Silêncio (s) que força nova linha |
+
+## v0.3 — transcrição de música corrigida
+- Sem filtro de voz (VAD) na 1ª passada: ele é feito para fala e apagava o
+  canto com instrumentos (sobrava 1 palavra). Parâmetros de música:
+  `condition_on_previous_text=False`, temperaturas de fallback, filtro de
+  alucinação em trecho instrumental.
+- Se vierem poucas palavras para o tamanho da música, tenta de novo
+  automaticamente (VAD frouxo; no idioma Auto, português e inglês) e fica
+  com a melhor. Aviso na tela + botão **↻ Transcrever de novo** (escolha o
+  idioma da música no seletor — melhora muito).
+- Transcrição em segundo plano com etapa, % e palavras encontradas.
+- Painel **Letra completa** (todas as linhas, clique para ir até ela),
+  botões grandes **▶ Play** e **🎬 Gerar MP4 1080p**, passos 1-2-3 no topo.

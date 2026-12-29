@@ -52,3 +52,46 @@ assert arr.dtype.name == "float32" and 47000 < len(arr) < 49000, (arr.dtype, len
 req = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")).read()
 assert "av>=17.1,<19" in req and "faster-whisper==1.2.1" in req, req
 print("OK regressão metadata_errors: _load_audio_16k", len(arr), "amostras; pin av<19 presente")
+
+# --- v0.3: upload assíncrono c/ status, UI óbvia, fallback poucas palavras ---
+html = c.get("/").text
+for frag in ["Letra completa", "btnPlayBig", "Gerar MP4 1080p", "Transcrever de novo",
+             "1 · Carregar a música", "loadBar"]:
+    assert frag in html, frag
+orig = tp.transcribe_audio
+tp.transcribe_audio = lambda path, language=None, progress_cb=None: (
+    progress_cb("Transcrevendo a música…", 50, 3) if progress_cb else None,
+    {"text": "ola mundo de novo", "language": "pt", "language_probability": 0.9,
+     "duration": 10.0, "warning": None, "attempts": [],
+     "words": [{"word": w, "start": i, "end": i + 0.5}
+               for i, w in enumerate("ola mundo de novo".split())],
+     "lines": []})[1]
+try:
+    r = c.post("/api/upload", files={"file": ("musica.mp3", b"0" * 5000, "audio/mpeg")})
+    assert r.status_code == 200 and r.json()["status"] in ("transcribing", "done"), r.text
+    jid = r.json()["job_id"]
+    for _ in range(50):
+        st = c.get(f"/api/job/{jid}/status").json()
+        if st["status"] == "done": break
+        time.sleep(0.1)
+    assert st["status"] == "done" and st["word_count"] == 4 and st["line_count"] >= 1, st
+finally:
+    tp.transcribe_audio = orig
+# escada de fallback: 1ª passada só "You" -> tenta de novo e aproveita a melhor
+calls = []
+def fake_run(model, audio, lang, vad, cb, stage):
+    calls.append((lang, vad))
+    if len(calls) == 1:
+        return ([{"word": "You", "start": 0, "end": 0.5}], "You",
+                type("I", (), {"language": "en", "language_probability": 0.4, "duration": 160.0})())
+    ws = [{"word": f"palavra{i}", "start": i * 2.0, "end": i * 2.0 + 0.5} for i in range(80)]
+    return ws, " ".join(w["word"] for w in ws), \
+        type("I", (), {"language": "en", "language_probability": 0.9, "duration": 160.0})()
+orig_run, orig_model = tp._run_whisper, tp.get_model
+tp._run_whisper, tp.get_model = fake_run, lambda: object()
+try:
+    r = tp.transcribe_audio(str(audio), language=None)
+    assert len(calls) >= 2 and len(r["words"]) == 80 and r["warning"] is None, (calls, len(r["words"]))
+finally:
+    tp._run_whisper, tp.get_model = orig_run, orig_model
+print("OK v0.3: status assíncrono, UI letra completa/Play/MP4, fallback pós-'You'", calls)
