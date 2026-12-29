@@ -20,7 +20,10 @@ Funcionalidades:
 
 from __future__ import annotations
 
+import difflib
 import json
+import re
+import unicodedata
 import os
 import subprocess
 import socket
@@ -68,11 +71,26 @@ def _resource(name: str) -> Path:
 # Configuração
 # ---------------------------------------------------------------------------
 APP_NAME = "A Media Presenter TP — Auto"
-VERSION = "0.4.1"
+VERSION = "0.5"
 
-WHISPER_MODEL_SIZE = "small"   # base | small | medium | large-v3
+WHISPER_MODEL_SIZE = "medium"  # padrão da qualidade alta
 WHISPER_DEVICE = "cpu"
 WHISPER_COMPUTE = "int8"
+# v0.5: qualidade configurável. "qualidade" = modelo maior (medium),
+# acerta bem mais em português cantado, mas baixa ~1,5 GB na 1ª vez e
+# demora mais; "rapida" = small (o de antes). Nenhum modelo é 100% em
+# música — por isso há correção por dicionário + editor fácil.
+QUALITY_PROFILES = {
+    "qualidade": {"model": "medium", "beam_size": 8, "best_of": 8,
+                  "label": "Qualidade alta (medium)"},
+    "rapida": {"model": "small", "beam_size": 5, "best_of": 5,
+               "label": "Rápida (small)"},
+}
+DEFAULT_QUALITY = "qualidade"
+
+def _quality_profile(quality):
+    return QUALITY_PROFILES.get((quality or "").strip().lower(),
+                                QUALITY_PROFILES[DEFAULT_QUALITY])
 
 MAX_CHARS_PER_LINE = 48
 PAUSE_THRESHOLD_S = 0.55
@@ -87,22 +105,19 @@ app = FastAPI(title=APP_NAME, version=VERSION)
 JOBS: dict[str, dict[str, Any]] = {}
 VIDEO_JOBS: dict[str, dict[str, Any]] = {}
 _video_lock = threading.Lock()
-_model: WhisperModel | None = None
+_models: dict[str, WhisperModel] = {}
 _model_lock = threading.Lock()
 
 
-def get_model() -> WhisperModel:
-    global _model
+def get_model(model_size: str | None = None) -> WhisperModel:
+    size = model_size or WHISPER_MODEL_SIZE
     with _model_lock:
-        if _model is None:
-            print(f"[TP] Carregando Whisper '{WHISPER_MODEL_SIZE}' ({WHISPER_DEVICE}/{WHISPER_COMPUTE})...")
-            _model = WhisperModel(
-                WHISPER_MODEL_SIZE,
-                device=WHISPER_DEVICE,
-                compute_type=WHISPER_COMPUTE,
-            )
+        if size not in _models:
+            print(f"[TP] Carregando Whisper '{size}' ({WHISPER_DEVICE}/{WHISPER_COMPUTE})...")
+            _models[size] = WhisperModel(
+                size, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE)
             print("[TP] Modelo pronto.")
-        return _model
+        return _models[size]
 
 
 # ---------------------------------------------------------------------------
@@ -135,12 +150,183 @@ def _segment_words(seg):
         word=(w.word or "").strip()
         if word:
             out.append({"word":word,"start":round(float(w.start),3),
-                        "end":round(max(float(w.end),float(w.start)+0.05),3)})
+                        "end":round(max(float(w.end),float(w.start)+0.05),3),
+                        "prob":round(float(getattr(w,"probability",0) or 0),3)})
     return out
 
-def _run_whisper(model,audio,language,vad,progress_cb,stage):
+
+# ---------------------------------------------------------------------------
+# v0.5: correção pós-transcrição por dicionário PT + vocabulário guiado
+# ---------------------------------------------------------------------------
+# Palavras comuns de letra de música em português (com acento). A correção
+# só troca palavra de BAIXA confiança que não está no dicionário por uma
+# palavra muito parecida (ex.: basoura->vassoura, barrendo->varrendo).
+# Nome próprio (maiúscula no meio da frase) e inglês comum nunca são
+# mexidos. Não é perfeito: a lista de correções aparece na tela p/ conferir.
+_PT_WORDS = """
+amor coração alma vida sonho sonhos noite dia manhã tarde céu terra mar rio
+lua sol estrela estrelas vento chuva fogo água flor flores jardim caminho
+estrada casa rua cidade campo praia onda ondas areia pedra pedras montanha
+vassoura varrendo varrer vassouras limpeza poeira chão porta janela parede
+quarto sala cozinha banheiro mesa cadeira cama roupa sapato chapéu vestido
+cabelo olhos boca rosto mão mãos braço corpo sangue lágrima lágrimas sorriso
+beijo abraço saudade lembrança memória tempo momento hora horas ano anos
+mundo gente homem mulher menino menina criança mãe pai filho filha irmão
+irmã amigo amiga amigos povo senhor senhora deus anjo santo igreja fé
+esperança verdade mentira liberdade paz guerra luta força coragem medo dor
+alegria tristeza felicidade paixão desejo vontade sorte destino história
+canção música violão guitarra piano bateria tambor dança festa carnaval
+samba forró sertanejo rock blues jazz festa noite balada bar cerveja vinho
+café comida feijão arroz carne peixe fruta maçã banana laranja limão
+cantar canta cantando cantou dançar dança dançando amar ama amando amou
+querer quero querendo olhar olha olhando viu ver vendo ouvir ouve ouvindo
+falar fala falando falou dizer diz dizendo disse pensar pensa pensando
+sentir sente sentindo chorar chora chorando sorrir sorri sorrindo rir
+andar anda andando correr corre correndo chegar chega chegando sair sai
+saindo entrar entra entrando voltar volta voltando ficar fica ficando
+passar passa passando levar leva levando trazer traz trazendo deixar deixa
+pegando pegar pega dar dando deu fazer faz fazendo fez saber sabe sabendo
+conhecer conhece conhecer viver vive vivendo morrer morre morrendo nascer
+nasce crescer cresce trabalhar trabalha brincar brinca jogar joga estudar
+dormir dorme dormindo acordar acorda sonhar sonha lembrar lembra esquecer
+esquece esperar espera encontrar encontra procurar procura perder perde
+ganhar ganha vencer vence lutar luta sofrer sofre doer dói curar cura
+abrir abre abrindo fechar fecha fechando começar começa terminar termina
+continuar continua parar para parando seguir segue seguindo subir sobe
+descer desce cair cai caindo levantar levanta sentar senta deitar deita
+beber bebe bebendo comer come comendo cozinhar lavar lava lavando limpar
+limpa limpando arrumar arruma guardar guarda mostrar mostra esconder
+esconde contar conta contando escrever escreve escrevendo ler lendo
+bonito bonita lindo linda grande pequeno pequeno nova novo velho velha
+jovem forte fraco alto alta baixo baixa longo longa curto curta cheio
+vazia vazio quente frio fria doce amargo claro clara escuro escura
+branco branca preto preta vermelho vermelha azul verde amarelo amarela
+rosa roxo dourado prateado feliz triste sozinho sozinha junto junta longe
+perto dentro fora cima baixo frente trás lado meio começo fim sempre
+nunca jamais hoje ontem amanhã agora depois antes já ainda também muito
+pouco mais menos bem mal assim aqui ali lá onde quando como porque por
+que quem qual quanto quanta todos todas tudo nada alguém ninguém outro
+outra outros outras mesmo mesma cada qualquer algum alguma nenhum nenhuma
+meu minha seu sua nosso nossa dele dela deles delas comigo contigo
+você vocês nós eles elas ele ela eu tu me te se nos lhe lhes isso isto
+aquilo esse essa este esta aquele aquela esses essas estes estas
+sou é são era eram foi foram seja sendo estou está estão estava estavam
+tenho tem têm tinha tinham tive teve vou vai vão ia iam fui foram
+posso pode podem podia quero quer querem queria faço faz fazem fazia
+digo diz dizem dizia vejo vê veem via sei sabe sabem sabia
+coraçãozinho amorzinho benzinho querida querido queridos saudadezinha
+sertão caipira viola sanfona zabumba triângulo forrozeiro vaqueiro boiada
+cavalo boi vaca galinha passarinho pássaro borboleta abelha formiga
+cachorro gato peixe cobra leão tigre elefante macaco urso lobo raposa
+árvore folha folhas galho raiz semente fruto frutos campo mato floresta
+riozinho cachoeira lagoa poço ponte barco navio trem carro ônibus avião
+bicicleta moto caminhão estrada trilho estação aeroporto porto
+dinheiro trabalho emprego patrão salário conta banco loja mercado feira
+preço barato caro comprar vende vender compra pagando pagar deve devendo
+escola livro caderno lápis caneta papel prova aula professor aluno lição
+número letra palavra frase texto história desenho pintura foto filme
+telefone celular computador televisão rádio jornal revista carta mensagem
+aniversário casamento batizado formatura natal ano novo páscoa festa
+presente bolo vela velas balão balões música dançando cantando tocando
+gente boa noite bom dia boa tarde obrigado obrigada desculpa por favor
+tchau adeus olá oi ei ah oh eh hum la laia laiá refrão verso estrofe
+"""
+PT_DICTIONARY = sorted(set(_PT_WORDS.split()))
+_PT_SET = set(PT_DICTIONARY)
+# inglês comum: nunca "corrigir" para português
+_EN_COMMON = set("""the and you your yours love heart night day baby girl boy
+man woman world life time way home back down out over under again never
+always forever together apart blackbird singing dead broken wings learn
+fly eyes see waiting moment arise holy light dark sun moon star stars
+river road town city blue red green white black good bad happy sad
+free freedom dream dreams soul mind body hand hands face eyes smile
+kiss hold feel feeling lonely tonight tomorrow yesterday morning
+beautiful wonderful amazing little big small long short high low
+come comes coming go goes going gone take takes taking get gets make
+makes know knows think thinks want wants need needs look looks looking
+say says said tell tells told sing sings singing song songs music dance
+dancing play playing rock roll blues jazz king queen prince princess
+angel devil heaven hell god lord jesus christ mary john paul george
+ringo lennon mccartney beatles""".split())
+
+def _norm_word(w):
+    return unicodedata.normalize("NFKD", w.lower()).encode(
+        "ascii", "ignore").decode()
+
+_PT_NORM = {}
+for _w in PT_DICTIONARY:
+    _PT_NORM.setdefault(_norm_word(_w), _w)
+_PT_NORM_LIST = sorted(_PT_NORM)
+
+def correct_pt_words(words):
+    """Corrige confusões de som (b/v, s/ss...) via dicionário PT.
+    Devolve (palavras, correções[{de,para}]). Conservador de propósito."""
+    corrections = []
+    prev_end_punct = True  # início: maiúscula pode ser só começo de frase
+    for w in words:
+        raw = w["word"]
+        core = raw.strip(".,!?;:…\"'()[]")
+        low = core.lower()
+        sentence_start = prev_end_punct
+        prev_end_punct = raw.rstrip().endswith((".", "!", "?", "…"))
+        if len(core) < 4 or not core.isalpha():
+            continue
+        if low in _PT_SET or low in _EN_COMMON:
+            continue
+        # nome próprio: maiúscula fora do começo da frase -> não mexe
+        if core[:1].isupper() and not sentence_start:
+            continue
+        prob = w.get("prob")
+        if prob and prob >= 0.85:   # modelo confiante: respeita
+            continue
+        norm = _norm_word(core)
+        if norm in _PT_NORM:        # só faltava acento: coracao->coração
+            fixed = _PT_NORM[norm]
+        else:
+            close = difflib.get_close_matches(norm, _PT_NORM_LIST, n=2,
+                                              cutoff=0.78)
+            if not close:
+                continue
+            best = close[0]
+            ratio = difflib.SequenceMatcher(None, norm, best).ratio()
+            # b/v e s/z são a confusão clássica do canto em PT
+            phonetic = norm[:1] in "bv" and best[:1] in "bv" or \
+                norm[:1] in "sz" and best[:1] in "sz"
+            if ratio < 0.80 and not (phonetic and ratio >= 0.78):
+                continue
+            if len(close) > 1:      # empate: não arrisca
+                r2 = difflib.SequenceMatcher(None, norm, close[1]).ratio()
+                if ratio - r2 < 0.03:
+                    continue
+            fixed = _PT_NORM[best]
+        if core[:1].isupper():
+            fixed = fixed[:1].upper() + fixed[1:]
+        if fixed != core:
+            w["word"] = raw.replace(core, fixed, 1)
+            corrections.append({"de": core, "para": fixed})
+    return words, corrections
+
+def build_initial_prompt(language, vocab=""):
+    """Guia o Whisper: idioma + palavras que o Alan sabe que aparecem."""
+    vocab = ", ".join(re.split(r"[,;\n]+", vocab or "")).strip(" ,")
+    vocab = re.sub(r"\s+", " ", vocab)[:400]
+    if language == "pt":
+        base = ("Letra de música em português brasileiro, cantada com "
+                "clareza e boa dicção.")
+    elif language == "en":
+        base = "Song lyrics in English, sung clearly."
+    else:
+        base = ""
+    if vocab:
+        base = (base + " Palavras da música: " + vocab + ".").strip()
+    return base or None
+
+def _run_whisper(model,audio,language,vad,progress_cb,stage,quality=None,vocab=""):
     """Uma passada do Whisper com parâmetros p/ MÚSICA (canto+instrumentos)."""
-    kw=dict(language=language,word_timestamps=True,beam_size=5,best_of=5,
+    prof=_quality_profile(quality)
+    kw=dict(language=language,word_timestamps=True,
+            beam_size=prof["beam_size"],best_of=prof["best_of"],
+            initial_prompt=build_initial_prompt(language,vocab),
             temperature=[0.0,0.2,0.4,0.6,0.8,1.0],
             condition_on_previous_text=False,   # evita loop/alucinação em refrão
             compression_ratio_threshold=2.4,log_prob_threshold=-1.0,
@@ -175,12 +361,15 @@ def _quality(words,duration):
     span=max(0.0,words[-1]["end"]-words[0]["start"])
     return len(words)/max(duration,1.0) + 0.5*(span/duration)
 
-def transcribe_audio(path: str, language: str | None = None, progress_cb=None) -> dict:
+def transcribe_audio(path: str, language: str | None = None, progress_cb=None,
+                     quality: str | None = None, vocab: str = "") -> dict:
     """Música primeiro SEM VAD: o VAD (feito p/ fala) apaga canto com
     instrumentos e sobra 1 palavra (caso real: só 'You' numa música de
     2:40). Se vier pouca palavra, tenta VAD frouxo e, no Auto, pt/en."""
-    if progress_cb: progress_cb("Carregando modelo Whisper (1ª vez baixa o modelo)…",0,0)
-    model=get_model()
+    prof=_quality_profile(quality)
+    if progress_cb: progress_cb(
+        f"Carregando modelo Whisper {prof['label']} (1ª vez baixa o modelo)…",0,0)
+    model=get_model(prof["model"])
     if progress_cb: progress_cb("Preparando áudio…",2,0)
     audio=_load_audio_16k(path)
     peak=float(abs(audio).max()) if len(audio) else 0.0
@@ -189,7 +378,7 @@ def transcribe_audio(path: str, language: str | None = None, progress_cb=None) -
     attempts=[]
     def attempt(lang,vad,label):
         if progress_cb: progress_cb(label,3,0)
-        w,t,info=_run_whisper(model,audio,lang,vad,progress_cb,label)
+        w,t,info=_run_whisper(model,audio,lang,vad,progress_cb,label,quality=quality,vocab=vocab)
         attempts.append({"modo":label,"palavras":len(w),
                          "idioma":getattr(info,"language",lang)})
         return w,t,info
@@ -206,6 +395,13 @@ def transcribe_audio(path: str, language: str | None = None, progress_cb=None) -
             w2,t2,i2=attempt(lang,False,f"Poucas palavras — tentando em {'português' if lang=='pt' else 'inglês'}…")
             if _quality(w2,duration)>_quality(words,duration): words,text,info=w2,t2,i2
             if len(words)>=max(15,duration*0.35): break
+    # v0.5: correção por dicionário só em português (forçado ou detectado)
+    corrections=[]
+    eff_lang=language or getattr(info,"language",None)
+    if eff_lang=="pt":
+        words,corrections=correct_pt_words(words)
+        if corrections:
+            text=" ".join(w["word"] for w in words)
     lines=group_words_into_lines(words)
     warning=None
     if len(words)<15:
@@ -219,7 +415,9 @@ def transcribe_audio(path: str, language: str | None = None, progress_cb=None) -
     return {"text":text,"language":getattr(info,"language",language),
             "language_probability":round(float(getattr(info,"language_probability",0) or 0),3),
             "duration":round(duration,3),"words":words,"lines":lines,
-            "warning":warning,"attempts":attempts}
+            "warning":warning,"attempts":attempts,
+            "corrections":corrections,"quality":quality or DEFAULT_QUALITY,
+            "model":prof["model"]}
 
 
 def group_words_into_lines(
@@ -358,13 +556,13 @@ def index():
     return HTML_PAGE
 
 
-def _transcribe_job(job_id: str, analyze_path: str, language, max_chars, pause_s):
+def _transcribe_job(job_id: str, analyze_path: str, language, max_chars, pause_s, quality=None, vocab=""):
     job=JOBS[job_id]; t0=time.time()
     def cb(stage,pct,nwords):
         job.update(status="transcribing",stage=stage,progress=pct,
                    words_found=nwords,elapsed=round(time.time()-t0,1))
     try:
-        result=transcribe_audio(analyze_path,language=language or None,progress_cb=cb)
+        result=transcribe_audio(analyze_path,language=language or None,progress_cb=cb,quality=quality,vocab=vocab)
         result["lines"]=group_words_into_lines(result["words"],max_chars=max_chars,pause_s=pause_s)
         job.update(result=result,status="done",stage="Pronto",progress=100,
                    elapsed=round(time.time()-t0,1))
@@ -386,12 +584,17 @@ def _job_payload(job_id: str) -> dict:
             "word_count":len(r.get("words") or []),
             "lines":r.get("lines") or [],"words":r.get("words") or [],
             "text":r.get("text",""),"warning":r.get("warning"),
-            "attempts":r.get("attempts") or []}
+            "attempts":r.get("attempts") or [],
+            "corrections":r.get("corrections") or [],
+            "quality":r.get("quality") or job.get("quality"),
+            "model":r.get("model")}
 
 @app.post("/api/upload")
 async def upload(
     file: UploadFile = File(...),
     language: str | None = Query(None),
+    quality: str | None = Query(None),
+    vocab: str = Query(""),
     max_chars: int = Query(48, ge=20, le=120),
     pause_s: float = Query(0.55, ge=0.15, le=2.0),
 ):
@@ -409,12 +612,13 @@ async def upload(
     JOBS[job_id] = {"audio_path": str(save_path), "audio_ext": ext,
                     "result": None, "filename": file.filename,
                     "max_chars": max_chars, "pause_s": pause_s,
+                    "language": language, "quality": quality, "vocab": vocab,
                     "status": "transcribing", "stage": "Recebendo a música…",
                     "progress": 0, "words_found": 0, "error": None}
     # transcrição em segundo plano: a tela mostra etapa/%/tempo (antes a
     # requisição ficava bloqueada minutos e a tela parecia estática)
     threading.Thread(target=_transcribe_job,
-                     args=(job_id, str(save_path), language, max_chars, pause_s),
+                     args=(job_id, str(save_path), language, max_chars, pause_s, quality, vocab),
                      daemon=True).start()
     return _job_payload(job_id)
 
@@ -432,11 +636,16 @@ async def retranscribe(job_id: str, payload: dict | None = None):
     if job.get("status")=="transcribing":
         return _job_payload(job_id)
     language=(payload or {}).get("language") or None
+    quality=(payload or {}).get("quality") or job.get("quality")
+    vocab=(payload or {}).get("vocab")
+    if vocab is None: vocab=job.get("vocab","")
+    job.update(language=language,quality=quality,vocab=vocab)
     job.update(status="transcribing",stage="Transcrevendo de novo…",
                progress=0,words_found=0,error=None)
     threading.Thread(target=_transcribe_job,
                      args=(job_id, job["audio_path"], language,
-                           job.get("max_chars",48), job.get("pause_s",0.55)),
+                           job.get("max_chars",48), job.get("pause_s",0.55),
+                           quality, vocab),
                      daemon=True).start()
     return _job_payload(job_id)
 
@@ -488,15 +697,21 @@ async def update_lines(job_id: str, payload: dict):
     for ln in lines:
         if not isinstance(ln, dict) or "text" not in ln:
             continue
-        clean.append({
-            "text": str(ln["text"]).strip(),
-            "start": round(float(ln.get("start", 0)), 3),
-            "end": round(float(ln.get("end", ln.get("start", 0) + 1.5)), 3),
-            "words": ln.get("words", []),
-        })
+        text=str(ln["text"]).strip()
+        start=round(float(ln.get("start", 0)), 3)
+        end=round(float(ln.get("end", start + 1.5)), 3)
+        if end<=start: end=start+1.5
+        old_words=ln.get("words") or []
+        if " ".join(w.get("word","") for w in old_words).strip()==text and old_words:
+            words=old_words
+        else:  # texto corrigido: redistribui os tempos pelas palavras novas
+            parts=text.split(); step=(end-start)/max(len(parts),1)
+            words=[{"word":w,"start":round(start+i*step,3),
+                    "end":round(start+(i+1)*step,3)} for i,w in enumerate(parts)]
+        clean.append({"text":text,"start":start,"end":end,"words":words})
     job["result"]["lines"] = clean
     job["result"]["text"] = " ".join(l["text"] for l in clean)
-    return {"ok": True, "line_count": len(clean)}
+    return {"ok": True, "line_count": len(clean), "lines": clean}
 
 
 @app.post("/api/job/{job_id}/regroup")
@@ -997,6 +1212,40 @@ HTML_PAGE = r"""<!DOCTYPE html>
     padding:10px 18px; font-size:.88rem; display:none; }
   .prog { height:10px; background:#21262d; border-radius:6px; overflow:hidden; width:min(520px,90%); }
   .prog > div { height:100%; background:var(--accent2); width:0%; transition:width .4s; }
+  .transcribe-opts { display:flex; gap:14px; align-items:center; flex-wrap:wrap;
+    padding:8px 16px; background:#161b22; border-bottom:1px solid var(--border); font-size:.9rem; }
+  .transcribe-opts label { display:flex; gap:6px; align-items:center; color:var(--dim); }
+  .transcribe-opts .vocab-label { flex:1; min-width:260px; }
+  .transcribe-opts input[type="text"] { flex:1; min-width:180px; }
+  .opts-hint { color:var(--dim); font-size:.82rem; flex-basis:100%; }
+  .corrections { display:none; padding:8px 16px; background:#12261a; color:#7ee2a0;
+    border-bottom:1px solid var(--accent2); font-size:.9rem; }
+  .edit-replace { display:flex; gap:6px; flex-wrap:wrap; padding:8px; border-bottom:1px solid var(--border); }
+  .edit-replace input { flex:1; min-width:90px; }
+  /* v0.4.2: faixa de progresso da geração do MP4 — bem visível, % grande */
+  .mp4-progress { display:none; padding:16px 22px 18px; background:linear-gradient(180deg,#1c2128,#161b22);
+    border-bottom:3px solid #d29922; box-shadow:0 6px 18px rgba(0,0,0,.45); }
+  .mp4-progress.show { display:block; }
+  .mp4-progress-head { display:flex; align-items:center; gap:18px; flex-wrap:wrap; margin-bottom:10px; }
+  .mp4-progress-title { font-size:1.25rem; font-weight:800; color:#fff; }
+  .mp4-progress-pct { font-size:3.2rem; line-height:1; font-weight:900; color:#e3b341;
+    font-variant-numeric:tabular-nums; text-shadow:0 2px 10px rgba(210,153,34,.35); }
+  .mp4-progress-detail { color:var(--dim); font-size:.95rem; }
+  .mp4-progress-track { height:34px; background:#0d1117; border:2px solid #d29922;
+    border-radius:999px; overflow:hidden; }
+  .mp4-progress-bar { height:100%; width:0%; border-radius:999px;
+    background:repeating-linear-gradient(45deg,#d29922 0 22px,#e3b341 22px 44px);
+    background-size:62px 62px; animation:mp4stripes .8s linear infinite;
+    transition:width .45s ease; }
+  @keyframes mp4stripes { to { background-position:62px 0; } }
+  .mp4-progress.done { border-bottom-color:var(--accent2); }
+  .mp4-progress.done .mp4-progress-pct { color:var(--current); text-shadow:none; }
+  .mp4-progress.done .mp4-progress-track { border-color:var(--accent2); }
+  .mp4-progress.done .mp4-progress-bar { background:var(--accent2); animation:none; }
+  .mp4-progress.error { border-bottom-color:var(--danger); }
+  .mp4-progress.error .mp4-progress-pct { color:#f85149; text-shadow:none; }
+  .mp4-progress.error .mp4-progress-track { border-color:var(--danger); }
+  .mp4-progress.error .mp4-progress-bar { background:var(--danger); animation:none; }
 </style>
 </head>
 <body>
@@ -1004,14 +1253,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <img src="/logo.png" alt="A Media Presenter TP" style="height:44px;width:auto" />
   <div>
     <h1>A Media Presenter TP — Auto</h1>
-    <div class="sub">MP3 → transcrição + teleprompter · v0.4.1</div>
+    <div class="sub">MP3 → transcrição + teleprompter · v0.5</div>
   </div>
   <div class="controls">
     <label class="btn primary" for="fileInput">Carregar áudio</label>
     <input type="file" id="fileInput" accept="audio/*,.mp3,.wav,.ogg,.flac,.m4a,.aac" />
     <select id="langSelect" title="Idioma">
       <option value="">Idioma: Auto</option>
-      <option value="pt">Português</option>
+      <option value="pt">Português (forçar)</option>
       <option value="en">English</option>
       <option value="es">Español</option>
       <option value="fr">Français</option>
@@ -1027,8 +1276,30 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </header>
 
 <div class="status" id="status">Pronto. Carregue um MP3 (ou WAV, OGG, FLAC…).</div>
+<div class="transcribe-opts" id="transcribeOpts">
+  <label>🎯 Qualidade da transcrição
+    <select id="qualitySelect" title="Modelo de transcrição">
+      <option value="qualidade" selected>Qualidade alta — medium (recomendado, demora mais)</option>
+      <option value="rapida">Rápida — small (mais rápido, erra mais)</option>
+    </select></label>
+  <label class="vocab-label">Palavras da música (opcional)
+    <input type="text" id="vocabInput" placeholder="ex.: vassoura, varrendo, nome da cidade…" title="Palavras que aparecem na letra ajudam o programa a acertar" /></label>
+  <span class="opts-hint">Música em português? Escolha <strong>Português (forçar)</strong> no idioma, lá em cima. Nenhuma transcrição de música é 100% — confira a letra e corrija em <strong>Editar</strong> (dá para trocar uma palavra em toda a letra de uma vez).</span>
+</div>
 <div class="steps"><span id="step1" class="on">1 · Carregar a música</span><span id="step2">2 · Transcrição automática</span><span id="step3">3 · ▶ Play e 🎬 Gerar MP4</span></div>
 <div class="warn" id="warnBox"></div>
+<div class="corrections" id="correctionsBox"></div>
+<div class="mp4-progress" id="mp4Progress" aria-live="polite">
+  <div class="mp4-progress-head">
+    <span class="mp4-progress-title" id="mp4ProgressTitle">🎬 Gerando MP4 1080p…</span>
+    <span class="mp4-progress-pct" id="mp4ProgressPct">0%</span>
+    <span class="mp4-progress-detail" id="mp4ProgressDetail">Preparando a geração do vídeo — não feche esta janela.</span>
+  </div>
+  <div class="mp4-progress-track" role="progressbar" aria-label="Progresso da geração do MP4"
+       aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="mp4ProgressTrack">
+    <div class="mp4-progress-bar" id="mp4ProgressBar"></div>
+  </div>
+</div>
 
 <div class="toolbar" id="toolbar">
   <div class="group">
@@ -1094,10 +1365,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="edit-panel" id="editPanel">
-      <h3>Editar linhas</h3>
+      <h3>Editar linhas — corrija e regere MP4/PDF</h3>
+      <div class="edit-replace">
+        <input type="text" id="replaceFrom" placeholder="palavra errada" />
+        <span>→</span>
+        <input type="text" id="replaceTo" placeholder="palavra certa" />
+        <button id="btnReplaceAll" title="Trocar em toda a letra">Trocar em toda a letra</button>
+      </div>
       <div class="edit-list" id="editList"></div>
       <div class="edit-actions">
-        <button id="btnSaveEdit" class="primary">Salvar</button>
+        <button id="btnSaveEdit" class="primary">💾 Salvar correções</button>
+        <button id="btnSaveMp4" title="Salvar e gerar o MP4 já corrigido">💾 Salvar e gerar MP4</button>
+        <button id="btnSavePdf" title="Salvar e baixar o PDF já corrigido">💾 Salvar e PDF</button>
         <button id="btnCancelEdit">Fechar</button>
       </div>
     </div>
@@ -1154,7 +1433,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <div class="modal-bg" id="devModal"><div class="modal" style="text-align:center">
 <img src="/logo.png" style="height:90px" alt="logo"/><h3>Desenvolvedor</h3>
-<p><strong style="color:#fff;font-size:1.05rem">Alan Hércules Alves Ferreira</strong><br/>SCHAID TECH · A Media Presenter TP — Auto v0.4.1</p>
+<p><strong style="color:#fff;font-size:1.05rem">Alan Hércules Alves Ferreira</strong><br/>SCHAID TECH · A Media Presenter TP — Auto v0.5</p>
 <p>📸 <a style="color:var(--highlight)" target="_blank" href="https://instagram.com/alan.coruja">instagram.com/alan.coruja</a><br/>
 🎵 <a style="color:var(--highlight)" target="_blank" href="https://tiktok.com/@alan.coruja">tiktok.com/@alan.coruja</a><br/>
 ▶️ <a style="color:var(--highlight)" target="_blank" href="https://youtube.com/@aitech9558">youtube.com/@aitech9558</a></p>
@@ -1179,6 +1458,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
   const btnFs = $("#btnFs");
   const btnEdit = $("#btnEdit");
   const langSelect = $("#langSelect");
+  const qualitySelect = $("#qualitySelect");
+  const vocabInput = $("#vocabInput");
+  try{
+    if(localStorage.getItem("tpLang")) langSelect.value=localStorage.getItem("tpLang");
+    if(localStorage.getItem("tpQuality")) qualitySelect.value=localStorage.getItem("tpQuality");
+    if(localStorage.getItem("tpVocab")) vocabInput.value=localStorage.getItem("tpVocab");
+  }catch(e){}
+  langSelect.addEventListener("change",()=>{try{localStorage.setItem("tpLang",langSelect.value);}catch(e){}});
+  qualitySelect.addEventListener("change",()=>{try{localStorage.setItem("tpQuality",qualitySelect.value);}catch(e){}});
+  vocabInput.addEventListener("change",()=>{try{localStorage.setItem("tpVocab",vocabInput.value);}catch(e){}});
   const speedSelect = $("#speedSelect");
   const editPanel = $("#editPanel");
   const editList = $("#editList");
@@ -1249,6 +1538,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const wb=$("#warnBox");
       if(data.warning){wb.textContent=data.warning;wb.style.display="block";}
       else wb.style.display="none";
+      const cb=$("#correctionsBox");
+      const corr=data.corrections||[];
+      if(corr.length){
+        const seen={}; const parts=[];
+        corr.forEach(c=>{const k=c.de+"→"+c.para; if(!seen[k]){seen[k]=1;parts.push(k);}});
+        cb.textContent="✏️ Correções automáticas pelo dicionário ("+corr.length+"): "+
+          parts.join(" · ")+" — confira; se alguma estiver errada, corrija em Editar.";
+        cb.style.display="block";
+      } else cb.style.display="none";
       setStatus("✅ Pronto — <strong>"+data.filename+"</strong> · "+
         lines.length+" linhas · "+(data.word_count||0)+" palavras · idioma: "+
         (data.language||"?")+" · "+fmt(duration)+
@@ -1263,6 +1561,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     const lang=langSelect.value;
     let url="/api/upload?max_chars="+($("#maxChars").value||48)+"&pause_s="+($("#pauseS").value||0.55);
     if(lang) url+="&language="+encodeURIComponent(lang);
+    url+="&quality="+encodeURIComponent(qualitySelect.value||"qualidade");
+    if(vocabInput.value.trim()) url+="&vocab="+encodeURIComponent(vocabInput.value.trim());
     try{
       const res=await fetch(url,{method:"POST",body:fd});
       if(!res.ok){const e=await res.json().catch(()=>({}));throw new Error(e.detail||res.statusText);}
@@ -1279,7 +1579,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     try{
       const res=await fetch("/api/job/"+jobId+"/retranscribe",{method:"POST",
         headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({language:langSelect.value||null})});
+        body:JSON.stringify({language:langSelect.value||null,quality:qualitySelect.value||null,vocab:vocabInput.value.trim()})});
       if(!res.ok) throw new Error("Falha ao retranscrever");
       showResult(await pollJob(jobId));
     }catch(e){showLoading(false);setStatus("Erro: "+e.message,true);}
@@ -1294,7 +1594,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const row=document.createElement("div");
       row.className="lyric-row"; row.dataset.idx=i;
       row.innerHTML='<span class="lt">'+fmt(ln.start)+'</span><span>'+escapeHtml(ln.text)+'</span>';
-      row.title="Ir para esta linha e tocar";
+      row.title="Clique: ir para esta linha e tocar · Duplo clique: corrigir esta linha";
+      row.addEventListener("dblclick",()=>{
+        if(!editMode){editMode=true;editPanel.classList.add("visible");}
+        buildEditList();
+        const inp=editList.querySelector('input[data-i="'+i+'"][data-f="text"]');
+        if(inp){inp.scrollIntoView({block:"center"});inp.focus();inp.select();}
+      });
       row.addEventListener("click",()=>{
         audio.currentTime=ln.start; updateHighlight(ln.start);
         audio.play(); btnPlay.textContent="Pause";$("#btnPlayBig").textContent="⏸ Pause";
@@ -1517,9 +1823,26 @@ HTML_PAGE = r"""<!DOCTYPE html>
   $("#btnExportTxt").addEventListener("click", () => download("/api/export/" + jobId + "/txt"));
   $("#btnExportJson").addEventListener("click", () => download("/api/export/" + jobId + "/json"));
 
+  function showMp4Progress(pct, detail, state) {
+    const box=$("#mp4Progress");
+    const value=Math.max(0,Math.min(100,Math.round(pct||0)));
+    box.classList.add("show");
+    box.classList.toggle("done", state==="done");
+    box.classList.toggle("error", state==="error");
+    $("#mp4ProgressTitle").textContent =
+      state==="done" ? "✅ MP4 pronto!" :
+      state==="error" ? "❌ Falha ao gerar o MP4" : "🎬 Gerando MP4 1080p…";
+    $("#mp4ProgressPct").textContent=value+"%";
+    if(detail) $("#mp4ProgressDetail").textContent=detail;
+    $("#mp4ProgressBar").style.width=value+"%";
+    $("#mp4ProgressTrack").setAttribute("aria-valuenow", value);
+  }
   $("#btnVideo").addEventListener("click", async () => {
     if (!jobId) return;
-    const btn=$("#btnVideo"); btn.disabled=true;
+    const btn=$("#btnVideo"), btnBig=$("#btnVideoBig");
+    btn.disabled=true; btnBig.disabled=true;
+    showMp4Progress(0, "Preparando a geração do vídeo — não feche esta janela.");
+    $("#mp4Progress").scrollIntoView({behavior:"smooth", block:"nearest"});
     try {
       let res=await fetch("/api/job/"+jobId+"/video",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({width:1920,height:1080,fps:30})});
       if(!res.ok){const e=await res.json().catch(()=>({}));throw new Error(e.detail||"Falha ao iniciar");}
@@ -1528,16 +1851,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if(!res.ok) throw new Error("Falha ao consultar progresso");
         const st=await res.json();
         if(st.status==="done"){
+          showMp4Progress(100, "Vídeo 1920×1080 gerado — o download começa automaticamente.", "done");
           setStatus('✅ Vídeo MP4 pronto (1920×1080) — <a href="'+st.url+'" download="'+st.filename+'" style="color:var(--highlight);font-weight:bold">⬇ Baixar MP4</a>');
           const a=document.createElement("a"); a.href=st.url; a.download=st.filename; a.click();
           break;
         }
         if(st.status==="error") throw new Error(st.error||"Falha ao gerar vídeo");
-        setStatus("🎬 Gerando MP4 1080p… "+Math.round(st.progress||0)+"%");
+        const frames=(st.frame&&st.total_frames) ?
+          "Quadro "+st.frame+" de "+st.total_frames+" · " : "";
+        showMp4Progress(st.progress||0,
+          frames+"confecção do vídeo em andamento — não feche esta janela.");
+        setStatus("🎬 Gerando MP4 1080p… <strong>"+Math.round(st.progress||0)+"%</strong>");
         await new Promise(r=>setTimeout(r,600));
       }
-    } catch(e){ setStatus("Erro no vídeo: "+e.message,true); }
-    finally{ btn.disabled=false; }
+    } catch(e){
+      showMp4Progress($("#mp4ProgressTrack").getAttribute("aria-valuenow")||0,
+        e.message, "error");
+      setStatus("Erro no vídeo: "+e.message,true);
+    }
+    finally{ btn.disabled=false; btnBig.disabled=false; }
   });
 
   btnEdit.addEventListener("click", () => {
@@ -1569,8 +1901,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     return String(s).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;");
   }
 
-  $("#btnSaveEdit").addEventListener("click", async () => {
-    if (!jobId) return;
+  async function saveEdit(){
+    if (!jobId) return false;
     const inputs = editList.querySelectorAll("input");
     const map = {};
     inputs.forEach(inp => {
@@ -1586,10 +1918,28 @@ HTML_PAGE = r"""<!DOCTYPE html>
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ lines: newLines }),
     });
-    if (!res.ok) { setStatus("Falha ao salvar edição", true); return; }
-    lines = newLines;
-    renderLines(); renderLyrics();
-    setStatus("Linhas atualizadas (" + lines.length + ").");
+    if (!res.ok) { setStatus("Falha ao salvar edição", true); return false; }
+    const data=await res.json().catch(()=>({}));
+    lines = data.lines || newLines;
+    renderLines(); renderLyrics(); broadcastState();
+    setStatus("✅ Correções salvas (" + lines.length + " linhas) — telão atualizado. Gere o MP4/PDF de novo para sair corrigido.");
+    return true;
+  }
+  $("#btnSaveEdit").addEventListener("click", saveEdit);
+  $("#btnSaveMp4").addEventListener("click", async()=>{ if(await saveEdit()) $("#btnVideo").click(); });
+  $("#btnSavePdf").addEventListener("click", async()=>{ if(await saveEdit()) $("#btnExportPdf").click(); });
+  $("#btnReplaceAll").addEventListener("click",()=>{
+    const from=$("#replaceFrom").value.trim(), to=$("#replaceTo").value.trim();
+    if(!from||!to){setStatus("Digite a palavra errada e a certa para trocar em toda a letra.",true);return;}
+    let n=0;
+    const esc=from.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+    const rx=new RegExp("(?<![\\p{L}])"+esc+"(?![\\p{L}])","giu");
+    editList.querySelectorAll('input[data-f="text"]').forEach(inp=>{
+      const before=inp.value;
+      inp.value=before.replace(rx,(m)=>{n++;return (m[0]===m[0].toUpperCase()&&m[0]!==m[0].toLowerCase())?to[0].toUpperCase()+to.slice(1):to;});
+    });
+    setStatus(n?("🔁 "+n+" troca(s) de \""+from+"\" → \""+to+"\" — clique em 💾 Salvar correções.")
+               :("Não achei \""+from+"\" nas linhas."), !n);
   });
 
   $("#btnHelp").addEventListener("click", () => $("#helpModal").classList.add("show"));

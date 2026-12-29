@@ -11,7 +11,8 @@ gerar MP4 e modo Telão (fullscreen).
 Botão **🎬 Gerar MP4 1080p**: cria vídeo **1920×1080, 30 fps, H.264 + AAC**
 com o **áudio original** e a letra rolando sincronizada (linha atual destacada,
 karaoke palavra a palavra, seta lateral e barra de progresso). Mostra o
-progresso em % e, ao terminar, baixa o arquivo `nome-da-musica_tp.mp4`
+uma **faixa de progresso bem visível, com a porcentagem bem grande** (e o
+quadro atual/total) e, ao terminar, baixa o arquivo `nome-da-musica_tp.mp4`
 automaticamente — pronto para usar como vídeo depois (telão, YouTube, etc.).
 
 ## Executável (Windows / Mac)
@@ -24,8 +25,10 @@ Feche a janela do programa para encerrar. O ffmpeg já vai embutido.
 - Windows: se o SmartScreen avisar, **Mais informações → Executar assim mesmo**.
 - Mac: primeira abertura com **botão direito → Abrir** (Gatekeeper).
 
-A primeira transcrição baixa o modelo Whisper `small` (alguns minutos);
-depois fica em cache e funciona offline.
+A primeira transcrição baixa o modelo Whisper escolhido (alguns minutos);
+depois fica em cache e funciona offline. **Qualidade alta** usa o modelo
+`medium` (~1,5 GB na 1ª vez, demora mais, acerta bem mais em português);
+**Rápida** usa o `small`.
 
 ## Rodar pelo código
 
@@ -48,6 +51,30 @@ python app.py
 | `WHISPER_COMPUTE` | `"int8"` | `int8` (CPU) ou `float16` (GPU) |
 | `MAX_CHARS_PER_LINE` | `48` | Tamanho aproximado das linhas |
 | `PAUSE_THRESHOLD_S` | `0.55` | Silêncio (s) que força nova linha |
+
+## v0.5 — transcrição em português bem melhor
+
+Nenhuma transcrição de música é 100% (voz + instrumentos confundem
+qualquer programa), mas a v0.5 ataca os erros tipo *basoura/barrendo*:
+
+- **Qualidade configurável**: seletor **Qualidade alta (medium)** — modelo
+  maior, recomendado — ou **Rápida (small)**; beam maior no modo qualidade.
+- **Português (forçar)** no seletor de idioma para música em português.
+- **Palavras da música**: digite palavras que aparecem na letra
+  (ex.: *vassoura, varrendo*) e o programa é guiado por esse vocabulário.
+- **Correção automática por dicionário PT**: palavra de baixa confiança
+  parecida com palavra do dicionário é corrigida (*basoura→vassoura*,
+  *barrendo→varrendo*, *coracao→coração*); nome próprio e inglês não são
+  mexidos, e a lista de correções aparece na tela para conferir.
+- **Editor fácil**: duplo clique numa linha da letra abre a correção nela;
+  **Trocar em toda a letra** substitui a palavra errada de uma vez;
+  **Salvar e gerar MP4/PDF** regera já corrigido (karaoke acompanha).
+
+## v0.4.2
+
+- Faixa de progresso da confecção/geração do MP4 bem visível, com a
+  porcentagem bem grande, barra grossa animada e quadro atual/total;
+  fica verde em 100% quando o vídeo está pronto.
 
 ## v0.4.1
 

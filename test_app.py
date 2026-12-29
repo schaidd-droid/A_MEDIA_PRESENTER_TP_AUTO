@@ -68,7 +68,7 @@ for frag in ["Letra completa", "btnPlayBig", "Gerar MP4 1080p", "Transcrever de 
              "1 · Carregar a música", "loadBar"]:
     assert frag in html, frag
 orig = tp.transcribe_audio
-tp.transcribe_audio = lambda path, language=None, progress_cb=None: (
+tp.transcribe_audio = lambda path, language=None, progress_cb=None, **kw: (
     progress_cb("Transcrevendo a música…", 50, 3) if progress_cb else None,
     {"text": "ola mundo de novo", "language": "pt", "language_probability": 0.9,
      "duration": 10.0, "warning": None, "attempts": [],
@@ -88,7 +88,7 @@ finally:
     tp.transcribe_audio = orig
 # escada de fallback: 1ª passada só "You" -> tenta de novo e aproveita a melhor
 calls = []
-def fake_run(model, audio, lang, vad, cb, stage):
+def fake_run(model, audio, lang, vad, cb, stage, **kw):
     calls.append((lang, vad))
     if len(calls) == 1:
         return ([{"word": "You", "start": 0, "end": 0.5}], "You",
@@ -97,7 +97,7 @@ def fake_run(model, audio, lang, vad, cb, stage):
     return ws, " ".join(w["word"] for w in ws), \
         type("I", (), {"language": "en", "language_probability": 0.9, "duration": 160.0})()
 orig_run, orig_model = tp._run_whisper, tp.get_model
-tp._run_whisper, tp.get_model = fake_run, lambda: object()
+tp._run_whisper, tp.get_model = fake_run, lambda *a: object()
 try:
     r = tp.transcribe_audio(str(audio), language=None)
     assert len(calls) >= 2 and len(r["words"]) == 80 and r["warning"] is None, (calls, len(r["words"]))
@@ -118,3 +118,80 @@ def test_v04():
     r=c.get("/api/export/pdfjob/pdf"); assert r.status_code==200 and r.content[:4]==b"%PDF", r.status_code
     print("v0.4 OK")
 test_v04()
+
+# --- v0.4.2: faixa de progresso do MP4 bem visível, % grande ---
+assert tp.VERSION == "0.5", tp.VERSION
+html = c.get("/").text
+for frag in ['id="mp4Progress"', 'id="mp4ProgressPct"', 'id="mp4ProgressBar"',
+             'id="mp4ProgressTrack"', 'role="progressbar"', "showMp4Progress",
+             "font-size:3.2rem", "height:34px", "v0.5",
+             "btnBig.disabled=true", "Quadro "]:
+    assert frag in html, frag
+print("OK v0.4.2: faixa de progresso MP4 visível, % grande (3.2rem), barra 34px")
+
+
+# --- v0.5: qualidade medium/small, PT forçado, vocabulário, dicionário, editor ---
+def _W(txt, prob=0.5):
+    return [{"word": w, "start": i, "end": i + .5, "prob": prob}
+            for i, w in enumerate(txt.split())]
+ws, corr = tp.correct_pt_words(_W("peguei a basoura e fui barrendo o chão"))
+assert " ".join(w["word"] for w in ws) == "peguei a vassoura e fui varrendo o chão", ws
+assert {c["para"] for c in corr} == {"vassoura", "varrendo"}, corr
+ws, corr = tp.correct_pt_words(_W("vasolra na mão meu coracao"))
+assert [w["word"] for w in ws] == ["vassoura", "na", "mão", "meu", "coração"], ws
+# nome próprio e inglês comum intocados; palavra confiante intocada
+ws, corr = tp.correct_pt_words(_W("Alan e Renata cantando Blackbird love"))
+assert corr == [] and ws[0]["word"] == "Alan", (ws, corr)
+ws, corr = tp.correct_pt_words(_W("the blackbird singing tonight", prob=0.4))
+assert corr == [], corr
+ws, corr = tp.correct_pt_words(_W("basoura barrendo", prob=0.95))
+assert corr == [], corr
+assert tp._quality_profile("qualidade")["model"] == "medium"
+assert tp._quality_profile("qualidade")["beam_size"] >= 8
+assert tp._quality_profile("rapida")["model"] == "small"
+assert tp._quality_profile(None)["model"] == "medium"
+prompt = tp.build_initial_prompt("pt", "vassoura, varrendo")
+assert "português brasileiro" in prompt and "vassoura" in prompt, prompt
+html = c.get("/").text
+for frag in ['id="qualitySelect"', "Qualidade alta", "medium", 'id="vocabInput"',
+             "Português (forçar)", 'id="correctionsBox"', "btnReplaceAll",
+             "Trocar em toda a letra", "btnSaveMp4", "btnSavePdf",
+             "Nenhuma transcrição de música é 100%", "dblclick"]:
+    assert frag in html, frag
+# editor: salvar linha corrigida redistribui palavras (karaoke/MP4 acompanham)
+tp.JOBS["editjob"] = {"filename": "m.mp3", "audio_path": "x", "audio_ext": ".mp3",
+    "result": {"language": "pt", "duration": 4, "words": [], "text": "",
+               "lines": [{"text": "basoura barrendo", "start": 0, "end": 2,
+                          "words": _W("basoura barrendo")}]}}
+r = c.put("/api/job/editjob/lines", json={"lines": [
+    {"text": "vassoura varrendo o chão", "start": 0, "end": 3,
+     "words": _W("basoura barrendo")}]})
+assert r.status_code == 200, r.text
+ln = r.json()["lines"][0]
+assert ln["text"] == "vassoura varrendo o chão"
+assert [w["word"] for w in ln["words"]] == ["vassoura", "varrendo", "o", "chão"], ln
+assert ln["words"][-1]["end"] == 3.0, ln
+# upload repassa qualidade/vocabulário/idioma p/ a transcrição
+seen = {}
+orig2 = tp.transcribe_audio
+def fake_tr(path, language=None, progress_cb=None, quality=None, vocab=""):
+    seen.update(language=language, quality=quality, vocab=vocab)
+    return {"text": "vassoura varrendo", "language": "pt",
+            "language_probability": 0.9, "duration": 5.0, "warning": None,
+            "attempts": [], "corrections": [{"de": "basoura", "para": "vassoura"}],
+            "quality": quality, "model": "medium",
+            "words": _W("vassoura varrendo"), "lines": []}
+tp.transcribe_audio = fake_tr
+try:
+    r = c.post("/api/upload?language=pt&quality=qualidade&vocab=vassoura",
+               files={"file": ("m.mp3", b"0" * 5000, "audio/mpeg")})
+    jid = r.json()["job_id"]
+    for _ in range(50):
+        st = c.get(f"/api/job/{jid}/status").json()
+        if st["status"] == "done": break
+        time.sleep(0.1)
+    assert st["status"] == "done" and st["corrections"], st
+    assert seen == {"language": "pt", "quality": "qualidade", "vocab": "vassoura"}, seen
+finally:
+    tp.transcribe_audio = orig2
+print("OK v0.5: medium/small, PT forçado, vocabulário, dicionário basoura->vassoura/barrendo->varrendo, editor+regenerar")
