@@ -1,4 +1,8 @@
-faster-whisper>=1.0.0
+# faster-whisper 1.2.1 quebra com PyAV>=19 (metadata_errors removido do
+# av.open) — pin obrigatório. O app também decodifica via ffmpeg embutido,
+# sem passar pelo decode_audio/PyAV.
+faster-whisper==1.2.1
+av>=17.1,<19
 fastapi>=0.110.0
 uvicorn[standard]>=0.27.0
 python-multipart>=0.0.9

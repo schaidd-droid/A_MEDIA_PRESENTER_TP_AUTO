@@ -34,6 +34,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, UploadFile, HTTPException, Query
 from fastapi.responses import HTMLResponse, FileResponse, Response
+import numpy as np
 from faster_whisper import WhisperModel
 from pydub import AudioSegment
 from PIL import Image, ImageDraw, ImageFont
@@ -106,10 +107,32 @@ def get_model() -> WhisperModel:
 # ---------------------------------------------------------------------------
 # Transcrição + agrupamento
 # ---------------------------------------------------------------------------
+def _load_audio_16k(path: str) -> "np.ndarray":
+    """Decodifica p/ float32 mono 16 kHz com o ffmpeg embutido.
+
+    NÃO usa faster_whisper.decode_audio (PyAV): faster-whisper 1.2.1 passa
+    metadata_errors= ao av.open(), argumento removido no PyAV 19 — a
+    transcrição quebrava com TypeError em build novo. Passando o array
+    pronto ao transcribe(), o caminho PyAV nunca é acionado.
+    """
+    proc = subprocess.run(
+        [FFMPEG_EXE, "-v", "error", "-i", path,
+         "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
+        capture_output=True,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        raise RuntimeError(
+            "Não consegui decodificar o áudio: "
+            + proc.stderr.decode("utf-8", "ignore")[-300:]
+        )
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
 def transcribe_audio(path: str, language: str | None = None) -> dict:
     model = get_model()
+    audio = _load_audio_16k(path)
     segments, info = model.transcribe(
-        path,
+        audio,
         language=language,
         word_timestamps=True,
         vad_filter=True,

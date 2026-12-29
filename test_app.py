@@ -45,3 +45,10 @@ mp4 = pathlib.Path(tp.VIDEO_DIR) / "teste_mp4.mp4"
 info = subprocess.run([tp.FFMPEG_EXE, "-i", str(mp4)], capture_output=True, text=True).stderr
 assert "1920x1080" in info and "h264" in info and "aac" in info, info
 print("OK MP4:", mp4.stat().st_size, "bytes", [l.strip() for l in info.splitlines() if "Stream" in l])
+
+# --- Regressão metadata_errors: decodificação sem PyAV + pin av<19 ---
+arr = tp._load_audio_16k(str(audio))
+assert arr.dtype.name == "float32" and 47000 < len(arr) < 49000, (arr.dtype, len(arr))
+req = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")).read()
+assert "av>=17.1,<19" in req and "faster-whisper==1.2.1" in req, req
+print("OK regressão metadata_errors: _load_audio_16k", len(arr), "amostras; pin av<19 presente")
