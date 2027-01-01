@@ -14,10 +14,9 @@ words = [{"word": w, "start": i * 0.4, "end": i * 0.4 + 0.3}
          for i, w in enumerate("ola mundo teste de linha do teleprompter".split())]
 lines = tp.group_words_into_lines(words)
 assert lines and "ola" in lines[0]["text"], lines
-assert "-->" in tp.lines_to_srt(lines, 10) and "WEBVTT" in tp.lines_to_vtt(lines, 10)
-port = tp._free_port(8765); assert 8765 <= port < 8785, port
+port = tp._random_port(); assert port > 0, port
 assert tp.FFMPEG_EXE, "ffmpeg"
-print("OK test_app: import, /, /logo.png, 404, upload inválido, linhas, SRT/VTT, porta", port, "ffmpeg", tp.FFMPEG_EXE)
+print("OK test_app: import, /, /logo.png, 404, upload inválido, linhas, porta aleatória", port, "ffmpeg", tp.FFMPEG_EXE)
 
 # --- MP4 real curto: 1920x1080 H.264/AAC, áudio + letra sincronizada ---
 import subprocess, time, pathlib
@@ -30,6 +29,7 @@ def _ln(text, start, end):
     return {"text": text, "start": start, "end": end,
             "words": [{"word": w, "start": start + i * step, "end": start + (i + 1) * step}
                       for i, w in enumerate(ws)]}
+tp.OUTPUT_VIDEO_DIR = pathlib.Path(tp.UPLOAD_DIR) / "videos_finais_teste"
 tp.JOBS["teste_mp4"] = {"audio_path": str(audio), "audio_ext": ".wav", "filename": "teste.mp3",
     "result": {"duration": 3.0, "lines": [_ln("primeira linha da musica", 0.0, 1.5),
                                           _ln("segunda linha sincronizada", 1.5, 3.0)]}}
@@ -40,6 +40,8 @@ for _ in range(120):
     if st["status"] in ("done", "error"): break
     time.sleep(0.5)
 assert st["status"] == "done" and st["progress"] == 100.0, st
+assert st["path"].endswith("teste_tp.mp4") and pathlib.Path(st["path"]).exists(), st
+assert st["folder"] == str(tp.OUTPUT_VIDEO_DIR), st
 r = c.get("/api/video/teste_mp4"); assert r.status_code == 200 and len(r.content) > 10000
 mp4 = pathlib.Path(tp.VIDEO_DIR) / "teste_mp4.mp4"
 info = subprocess.run([tp.FFMPEG_EXE, "-i", str(mp4)], capture_output=True, text=True).stderr
@@ -120,11 +122,11 @@ def test_v04():
 test_v04()
 
 # --- v0.4.2: faixa de progresso do MP4 bem visível, % grande ---
-assert tp.VERSION == "0.6", tp.VERSION
+assert tp.VERSION == "0.7", tp.VERSION
 html = c.get("/").text
 for frag in ['id="mp4Progress"', 'id="mp4ProgressPct"', 'id="mp4ProgressBar"',
              'id="mp4ProgressTrack"', 'role="progressbar"', "showMp4Progress",
-             "font-size:3.2rem", "height:34px", "v0.6",
+             "font-size:3.2rem", "height:34px", "v0.7",
              "btnBig.disabled=true", "Quadro "]:
     assert frag in html, frag
 print("OK v0.4.2: faixa de progresso MP4 visível, % grande (3.2rem), barra 34px")
@@ -207,8 +209,9 @@ tp.JOBS["pdfjob2"]={"filename":"Música da Vassoura (ao vivo).mp3","audio_path":
 r=c.get("/api/export/pdfjob2/pdf")
 assert r.status_code==200 and r.content[:4]==b"%PDF" and len(r.content)>5000, (r.status_code, r.text[:200])
 assert "filename*=UTF-8''" in r.headers["content-disposition"], r.headers["content-disposition"]
-for fmt in ["srt","vtt","txt"]:
-    r=c.get(f"/api/export/pdfjob2/{fmt}"); assert r.status_code==200, (fmt,r.status_code)
+r=c.get("/api/export/pdfjob2/txt"); assert r.status_code==200, r.status_code
+for fmt in ["srt","vtt"]:
+    assert c.get(f"/api/export/pdfjob2/{fmt}").status_code==404, fmt
 # job nao pronto -> 409 visivel, nao 500
 tp.JOBS["pending"]={"filename":"m.mp3","audio_path":"x","audio_ext":".mp3","result":None,"status":"transcribing"}
 assert c.get("/api/export/pending/pdf").status_code==409
@@ -217,7 +220,7 @@ assert c.put("/api/job/pending/lines",json={"lines":[]}).status_code==409
 src=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),"app.py")).read()
 assert src.count("_no_window_kwargs()")>=3 and "CREATE_NO_WINDOW" in src
 assert "pydub" not in src
-assert c.get("/api/health").json()["version"]=="0.6"
+assert c.get("/api/health").json()["version"]=="0.7"
 assert c.get("/api/model/status").status_code==200
 for wf in ["build-windows.yml","build-macos.yml"]:
     w=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),"upload","workflows",wf)).read()
@@ -226,3 +229,47 @@ print("OK v0.6: PDF com acento baixa, sem JSON, CREATE_NO_WINDOW, equilibrada pa
 
 assert "position:sticky" in html and "setStickyOffsets" in html and "--sticky-toolbar" in html
 print("OK v0.6 sticky: controles superiores fixos ao rolar")
+
+
+# --- v0.7: desktop offline, dock fixo Play/MP4, sem SRT/VTT, MP4 em pasta clara ---
+html = c.get("/").text
+for frag in ['id="dock"', 'id="mp4Actions"', 'id="mp4Path"', "Abrir pasta", "Abrir vídeo",
+             "Documentos/A_Media_Presenter_TP_Auto/Videos", "programa offline"]:
+    assert frag in html, frag
+assert "btnExportSrt" not in html and "btnExportVtt" not in html
+assert ">SRT<" not in html and ">VTT<" not in html and "localStorage" not in html
+# dock depois do </main> (fixo no rodapé, fora da área que rola)
+assert html.index('id="dock"') > html.index("</main>")
+assert html.index('id="playerBar"') > html.index('id="dock"')
+assert html.index('id="mp4Progress"') > html.index('id="dock"')
+# ajustes persistentes em arquivo (porta aleatória não perde idioma/fonte)
+import tempfile as _tf
+tp.SETTINGS_FILE = pathlib.Path(_tf.mkdtemp()) / "settings.json"
+r = c.post("/api/settings", json={"tpLang": "pt", "tpFontScale": 1.3, "lixo": 1})
+assert r.status_code == 200 and r.json()["settings"] == {"tpLang": "pt", "tpFontScale": 1.3}, r.text
+assert '"tpLang": "pt"' in c.get("/").text
+# telas/telão nativos (sem Qt no teste: desktop=False, comandos registrados)
+assert c.get("/api/screens").json() == {"desktop": False, "screens": []}
+assert c.post("/api/telao/open", json={"screen": 1}).status_code == 200
+assert tp._TELAO_CMD == {"action": "open", "screen": 1}
+assert c.post("/api/telao/close").status_code == 200
+assert tp._TELAO_CMD["action"] == "close"
+# abrir pasta/vídeo do MP4 gerado (captura sem abrir de verdade)
+opened = []
+orig_open = tp._open_path
+tp._open_path = lambda p: opened.append(str(p))
+try:
+    assert c.post("/api/job/teste_mp4/video/open-folder").status_code == 200
+    assert c.post("/api/job/teste_mp4/video/open-file").status_code == 200
+    assert opened[0] == str(tp.OUTPUT_VIDEO_DIR) and opened[1].endswith("teste_tp.mp4"), opened
+    assert c.post("/api/job/inexistente/video/open-file").status_code == 404
+finally:
+    tp._open_path = orig_open
+# janela desktop no código: QWebEngine, maximizada, porta aleatória, sem URL fixa
+assert "QWebEngineView" in src and "showMaximized" in src and "_random_port" in src
+assert "8765" not in src and "QLocalServer" in src and "downloadRequested" in src
+assert "PySide6" in req
+for wf in ["build-windows.yml", "build-macos.yml"]:
+    w = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "upload", "workflows", wf)).read()
+    assert "--collect-all PySide6" in w and "--windowed" in w and "--noconsole" in w, wf
+print("OK v0.7: desktop QWebEngine maximizado, dock fixo Play/MP4, sem SRT/VTT, MP4 em", tp.OUTPUT_VIDEO_DIR)

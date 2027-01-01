@@ -9,3 +9,7 @@ python-multipart>=0.0.9
 numpy>=1.24.0
 Pillow>=10.0.0
 imageio-ffmpeg>=0.5.1
+# v0.7: janela desktop própria (Chromium embutido) — sem navegador/URL.
+# QWebEngine mantém telão HDMI/BroadcastChannel iguais no Windows e Mac;
+# o executável fica maior por embutir o Chromium.
+PySide6>=6.6,<6.11

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-A Media Presenter TP — Auto (v0.6)
+A Media Presenter TP — Auto (v0.7)
 Teleprompter sincronizado com transcrição automática + ferramentas.
 
 Funcionalidades:
@@ -12,7 +12,7 @@ Funcionalidades:
   • Edição manual de texto e tempos
   • Offset global, velocidade de reprodução
   • Espelho, tamanho da fonte
-  • Exportar SRT, VTT, TXT e PDF da letra
+  • Exportar TXT e PDF da letra (legendas removidas na v0.7: sem uso no fluxo)
   • Gerar vídeo MP4 1920x1080 (H.264/AAC) com áudio original e letra sincronizada
   • Seek, atalhos de teclado
   • Modo Telão (fullscreen)
@@ -21,13 +21,13 @@ Funcionalidades:
 from __future__ import annotations
 
 import difflib
+import shutil
 import re
 import unicodedata
 import os
 import subprocess
 import socket
 import sys
-import webbrowser
 import tempfile
 import threading
 import time
@@ -81,7 +81,7 @@ def _resource(name: str) -> Path:
 # Configuração
 # ---------------------------------------------------------------------------
 APP_NAME = "A Media Presenter TP — Auto"
-VERSION = "0.6"
+VERSION = "0.7"
 
 WHISPER_MODEL_SIZE = "small"  # padrão equilibrado (v0.6)
 WHISPER_DEVICE = "cpu"
@@ -113,6 +113,10 @@ UPLOAD_DIR = Path(tempfile.gettempdir()) / "tp_auto_uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 VIDEO_DIR = UPLOAD_DIR / "videos"
 VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+# v0.7: MP4 final salvo em pasta clara e fixa (nada de download perdido):
+# Documentos/A_Media_Presenter_TP_Auto/Videos — caminho mostrado na tela
+OUTPUT_VIDEO_DIR = Path(os.environ.get("TP_AUTO_VIDEO_DIR") or
+                        Path.home() / "Documents" / "A_Media_Presenter_TP_Auto" / "Videos")
 
 app = FastAPI(title=APP_NAME, version=VERSION)
 JOBS: dict[str, dict[str, Any]] = {}
@@ -122,6 +126,31 @@ _models: dict = {}
 _model_lock = threading.Lock()
 _transcribe_lock = threading.Lock()  # 1 transcrição por vez (CPU não briga)
 MODEL_STATUS = {"state": "idle", "model": None, "detail": "", "mb": 0}
+# v0.7 desktop: ajustes salvos em arquivo (a porta interna é aleatória e
+# invisível; o armazenamento do navegador mudaria a cada abertura e perderia idioma/fonte)
+SETTINGS_FILE = Path.home() / "Documents" / "A_Media_Presenter_TP_Auto" / "settings.json"
+_SETTINGS_KEYS = {"tpLang", "tpQualityV6", "tpVocab", "tpFontScale"}
+def _load_settings() -> dict:
+    try:
+        d = __import__("json").loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        return {k: d[k] for k in _SETTINGS_KEYS if k in d}
+    except Exception:
+        return {}
+def _save_settings(patch: dict) -> dict:
+    cur = _load_settings()
+    for k, v in (patch or {}).items():
+        if k in _SETTINGS_KEYS:
+            cur[k] = v
+    try:
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(__import__("json").dumps(cur, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return cur
+# telas/telão nativos (preenchidos pela janela desktop Qt; None = navegador dev)
+_DESKTOP_SCREENS = None
+_TELAO_CMD = {"action": None, "screen": None}
+_TELAO_OPEN = {"open": False}
 
 def _model_cache_mb(size: str) -> float:
     try:
@@ -548,56 +577,6 @@ def group_words_into_lines(
     return lines
 
 
-def lines_to_srt(lines: list[dict], duration: float | None = None) -> str:
-    def ts(sec: float) -> str:
-        h = int(sec // 3600)
-        m = int((sec % 3600) // 60)
-        s = int(sec % 60)
-        ms = int(round((sec - int(sec)) * 1000))
-        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-    out = []
-    for n, ln in enumerate(lines, 1):
-        start = ln["start"]
-        end = ln.get("end")
-        if end is None or end <= start:
-            if n < len(lines):
-                end = lines[n]["start"]
-            else:
-                end = min((duration or start + 3), start + 4.0)
-        if end <= start:
-            end = start + 1.5
-        out.append(str(n))
-        out.append(f"{ts(start)} --> {ts(end)}")
-        out.append(ln["text"])
-        out.append("")
-    return "\n".join(out)
-
-
-def lines_to_vtt(lines: list[dict], duration: float | None = None) -> str:
-    def ts(sec: float) -> str:
-        h = int(sec // 3600)
-        m = int((sec % 3600) // 60)
-        s = int(sec % 60)
-        ms = int(round((sec - int(sec)) * 1000))
-        return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
-
-    out = ["WEBVTT", ""]
-    for n, ln in enumerate(lines, 1):
-        start = ln["start"]
-        end = ln.get("end")
-        if end is None or end <= start:
-            if n < len(lines):
-                end = lines[n]["start"]
-            else:
-                end = min((duration or start + 3), start + 4.0)
-        if end <= start:
-            end = start + 1.5
-        out.append(f"{ts(start)} --> {ts(end)}")
-        out.append(ln["text"])
-        out.append("")
-    return "\n".join(out)
-
 
 # ---------------------------------------------------------------------------
 # Rotas API
@@ -612,7 +591,33 @@ def logo():
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return HTML_PAGE
+    import json as _json
+    return HTML_PAGE.replace("__TP_SETTINGS_JSON__",
+                             _json.dumps(_load_settings(), ensure_ascii=False))
+
+@app.post("/api/settings")
+async def save_settings(payload: dict):
+    return {"ok": True, "settings": _save_settings(payload)}
+
+@app.get("/api/screens")
+def screens():
+    if _DESKTOP_SCREENS is None:
+        return {"desktop": False, "screens": []}
+    return {"desktop": True, "screens": _DESKTOP_SCREENS}
+
+@app.post("/api/telao/open")
+async def telao_open(payload: dict):
+    _TELAO_CMD.update(action="open", screen=payload.get("screen"))
+    return {"ok": True}
+
+@app.post("/api/telao/close")
+def telao_close():
+    _TELAO_CMD.update(action="close", screen=None)
+    return {"ok": True}
+
+@app.get("/api/telao/state")
+def telao_state():
+    return {"open": bool(_TELAO_OPEN.get("open"))}
 
 @app.get("/api/health")
 def health():
@@ -848,30 +853,6 @@ async def apply_offset(job_id: str, payload: dict):
     return {"ok": True, "lines": job["result"]["lines"]}
 
 
-@app.get("/api/export/{job_id}/srt")
-def export_srt(job_id: str):
-    job = _ready_job(job_id)
-    r = job["result"]
-    body = lines_to_srt(r["lines"], r.get("duration"))
-    return Response(
-        content=body,
-        media_type="application/x-subrip",
-        headers={"Content-Disposition": _content_disposition(f"{Path(job['filename']).stem}.srt")},
-    )
-
-
-@app.get("/api/export/{job_id}/vtt")
-def export_vtt(job_id: str):
-    job = _ready_job(job_id)
-    r = job["result"]
-    body = lines_to_vtt(r["lines"], r.get("duration"))
-    return Response(
-        content=body,
-        media_type="text/vtt",
-        headers={"Content-Disposition": _content_disposition(f"{Path(job['filename']).stem}.vtt")},
-    )
-
-
 @app.get("/api/export/{job_id}/txt")
 def export_txt(job_id: str):
     job = _ready_job(job_id)
@@ -1054,8 +1035,13 @@ def _render_video(job_id: str, width: int, height: int, fps: int) -> None:
         if rc!=0 or not tmp_path.exists() or tmp_path.stat().st_size==0:
             raise RuntimeError("ffmpeg: "+(err.strip().splitlines()[-1] if err.strip() else "falha desconhecida"))
         tmp_path.replace(out_path)
+        filename=f"{Path(job['filename']).stem}_tp.mp4"
+        OUTPUT_VIDEO_DIR.mkdir(parents=True,exist_ok=True)
+        final_path=OUTPUT_VIDEO_DIR/filename
+        shutil.copy2(out_path,final_path)
         st.update(status="done",progress=100.0,url=f"/api/video/{job_id}",
-                  filename=f"{Path(job['filename']).stem}_tp.mp4",size=out_path.stat().st_size)
+                  filename=filename,size=final_path.stat().st_size,
+                  path=str(final_path),folder=str(OUTPUT_VIDEO_DIR))
     except Exception as e:
         st.update(status="error",error=str(e))
 
@@ -1070,7 +1056,8 @@ async def generate_video(job_id: str, payload: dict | None = None):
     with _video_lock:
         cur=VIDEO_JOBS.get(job_id)
         if cur and cur.get("status")=="rendering": return cur
-        VIDEO_JOBS[job_id]={"status":"rendering","progress":0.0,"width":width,"height":height,"fps":fps}
+        VIDEO_JOBS[job_id]={"status":"rendering","progress":0.0,"width":width,"height":height,"fps":fps,
+                            "folder":str(OUTPUT_VIDEO_DIR)}
         threading.Thread(target=_render_video,args=(job_id,width,height,fps),daemon=True).start()
         return VIDEO_JOBS[job_id]
 
@@ -1079,6 +1066,32 @@ def video_status(job_id: str):
     st=VIDEO_JOBS.get(job_id)
     if not st: raise HTTPException(404,"Vídeo ainda não solicitado")
     return st
+
+def _open_path(path: Path):
+    """Abre pasta/arquivo no gerenciador do sistema, sem console."""
+    if sys.platform.startswith("win"):
+        os.startfile(str(path))  # noqa: S606 - caminho gerado pelo programa
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)], **_no_window_kwargs())
+    else:
+        subprocess.Popen(["xdg-open", str(path)], **_no_window_kwargs())
+
+@app.post("/api/job/{job_id}/video/open-folder")
+def video_open_folder(job_id: str):
+    st = VIDEO_JOBS.get(job_id) or {}
+    folder = Path(st.get("folder") or OUTPUT_VIDEO_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    _open_path(folder)
+    return {"ok": True, "folder": str(folder)}
+
+@app.post("/api/job/{job_id}/video/open-file")
+def video_open_file(job_id: str):
+    st = VIDEO_JOBS.get(job_id) or {}
+    path = Path(st.get("path") or "")
+    if st.get("status") != "done" or not path.exists():
+        raise HTTPException(404, "Vídeo ainda não gerado")
+    _open_path(path)
+    return {"ok": True, "path": str(path)}
 
 @app.get("/api/video/{job_id}")
 def get_video(job_id: str):
@@ -1138,7 +1151,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-    background: var(--bg); color: var(--text); min-height: 100vh;
+    background: var(--bg); color: var(--text); height: 100dvh; overflow: hidden;
     display: flex; flex-direction: column;
   }
   header {
@@ -1167,10 +1180,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     font-size: 0.8rem; color: var(--dim);
   }
   .status strong { color: var(--text); }
-  main { flex: 1; display: flex; flex-direction: column; position: relative; overflow: hidden; }
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; overflow: hidden; }
   .toolbar {
     background: var(--panel); border-bottom: 1px solid var(--border);
-    padding: 8px 18px; display: none; flex-wrap: wrap; gap: 8px; align-items: center;
+    padding: 8px 18px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex-shrink: 0;
   }
   .toolbar.visible { display: flex; }
   .toolbar .group {
@@ -1181,7 +1194,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .toolbar label { font-size: 0.75rem; color: var(--dim); }
   .player {
     background: var(--panel); border-bottom: 1px solid var(--border);
-    padding: 10px 18px; display: none; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 10px 18px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
   }
   .player.visible { display: flex; }
   .player audio { display: none; }
@@ -1265,7 +1278,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     max-width: 480px; line-height: 1.6; margin-top: 8px;
   }
   .features li { margin: 2px 0; }
-  body.fs header, body.fs .status, body.fs .toolbar, body.fs .player, body.fs .edit-panel { display: none !important; }
+  body.fs header, body.fs .status, body.fs .toolbar, body.fs .dock, body.fs .edit-panel { display: none !important; }
   body.fs .line { font-size: calc(2.3rem * var(--font-scale)); }
   body.fs .line.current { font-size: calc(2.7rem * var(--font-scale)); }
   body.fs .line.near { font-size: calc(2.4rem * var(--font-scale)); }
@@ -1345,7 +1358,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .transcribe-opts { position:sticky; top:var(--sticky-opts,0px); z-index:68; }
   .steps { position:sticky; top:var(--sticky-steps,0px); z-index:67; }
   .toolbar { position:sticky; top:var(--sticky-toolbar,0px); z-index:66; }
-  .player { position:sticky; top:var(--sticky-player,0px); z-index:65; }
+  /* v0.7: barra de Play + barra de gerar MP4 FIXAS no rodapé, sempre
+     visíveis — só o preview/letra se movimenta por cima delas */
+  .dock { flex-shrink:0; background:var(--panel); border-top:2px solid var(--border);
+    box-shadow:0 -6px 18px rgba(0,0,0,.45); z-index:64; }
+  .dock .player { border-bottom:none; }
+  .dock .mp4-progress { border-bottom:1px solid var(--border); }
 </style>
 </head>
 <body>
@@ -1353,7 +1371,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <img src="/logo.png" alt="A Media Presenter TP" style="height:44px;width:auto" />
   <div>
     <h1>A Media Presenter TP — Auto</h1>
-    <div class="sub">MP3 → transcrição + teleprompter · v0.6</div>
+    <div class="sub">MP3 → transcrição + teleprompter · v0.7 · programa offline</div>
   </div>
   <div class="controls">
     <label class="btn primary" for="fileInput">Carregar áudio</label>
@@ -1390,18 +1408,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="steps"><span id="step1" class="on">1 · Carregar a música</span><span id="step2">2 · Transcrição automática</span><span id="step3">3 · ▶ Play e 🎬 Gerar MP4</span></div>
 <div class="warn" id="warnBox"></div>
 <div class="corrections" id="correctionsBox"></div>
-<div class="mp4-progress" id="mp4Progress" aria-live="polite">
-  <div class="mp4-progress-head">
-    <span class="mp4-progress-title" id="mp4ProgressTitle">🎬 Gerando MP4 1080p…</span>
-    <span class="mp4-progress-pct" id="mp4ProgressPct">0%</span>
-    <span class="mp4-progress-detail" id="mp4ProgressDetail">Preparando a geração do vídeo — não feche esta janela.</span>
-  </div>
-  <div class="mp4-progress-track" role="progressbar" aria-label="Progresso da geração do MP4"
-       aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="mp4ProgressTrack">
-    <div class="mp4-progress-bar" id="mp4ProgressBar"></div>
-  </div>
-</div>
-
 <div class="toolbar" id="toolbar">
   <div class="group">
     <label>Fonte</label>
@@ -1426,31 +1432,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <button id="btnRegroup" title="Reagrupar linhas">Reagrupar</button>
   </div>
   <div class="group">
-    <button id="btnExportSrt">SRT</button>
-    <button id="btnExportVtt">VTT</button>
-    <button id="btnExportTxt">TXT</button>
-<button id="btnExportPdf">📄 PDF da letra</button>
-    <button id="btnVideo" title="Gerar vídeo MP4 1920x1080 com áudio e letra sincronizada">🎬 Gerar MP4 1080p</button>
+    <button id="btnExportTxt" disabled>TXT</button>
+<button id="btnExportPdf" disabled>📄 PDF da letra</button>
+    <button id="btnVideo" disabled title="Gerar vídeo MP4 1920x1080 com áudio e letra sincronizada">🎬 Gerar MP4 1080p</button>
   </div>
 </div>
 
 <main>
-  <div class="player" id="playerBar">
-    <audio id="audio"></audio>
-    <button id="btnPlayBig" class="primary big">▶ Play</button>
-    <button id="btnVideoBig" class="mp4 big">🎬 Gerar MP4 1080p</button>
-    <button id="btnRetranscribe" title="Transcrever de novo com o idioma selecionado acima">↻ Transcrever de novo</button>
-    <span class="time" id="timeLabel">00:00.0 / 00:00.0</span>
-    <input type="range" class="seek" id="seek" min="0" max="1000" value="0" step="1" />
-    <span class="speed-label">Vel.</span>
-    <select id="speedSelect" title="Velocidade">
-      <option value="0.5">0.5x</option>
-      <option value="0.75">0.75x</option>
-      <option value="1" selected>1x</option>
-      <option value="1.25">1.25x</option>
-      <option value="1.5">1.5x</option>
-    </select>
-  </div>
 
   <div style="flex:1;display:flex;overflow:hidden;position:relative">
     <div class="tp-wrap" id="tpWrap">
@@ -1495,7 +1483,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <li>Modo karaoke (palavra a palavra)</li>
       <li>Edição manual de texto e tempos</li>
       <li>Offset, velocidade, espelho, fonte</li>
-      <li>Exportar SRT / VTT / TXT / PDF da letra</li>
+      <li>Exportar TXT / PDF da letra</li>
       <li>Gerar vídeo MP4</li>
       <li>Modo Telão (fullscreen)</li>
     </ul>
@@ -1508,6 +1496,41 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <p class="hint" id="loadInfo">Pode levar de 30s a alguns minutos. Não feche esta janela.</p>
   </div>
 </main>
+
+<div class="dock" id="dock">
+<div class="mp4-progress" id="mp4Progress" aria-live="polite">
+  <div class="mp4-progress-head">
+    <span class="mp4-progress-title" id="mp4ProgressTitle">🎬 Gerando MP4 1080p…</span>
+    <span class="mp4-progress-pct" id="mp4ProgressPct">0%</span>
+    <span class="mp4-progress-detail" id="mp4ProgressDetail">Preparando a geração do vídeo — não feche esta janela.</span>
+  </div>
+  <div class="mp4-progress-track" role="progressbar" aria-label="Progresso da geração do MP4"
+       aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="mp4ProgressTrack">
+    <div class="mp4-progress-bar" id="mp4ProgressBar"></div>
+  </div>
+  <div class="mp4-actions" id="mp4Actions" style="display:none;margin-top:12px;gap:10px;flex-wrap:wrap;align-items:center">
+    <span id="mp4Path" style="font-family:Consolas,monospace;font-size:.92rem;color:var(--text);word-break:break-all"></span>
+    <button id="btnOpenMp4Folder" class="big">📂 Abrir pasta</button>
+    <button id="btnOpenMp4File" class="big primary">▶ Abrir vídeo</button>
+  </div>
+</div>
+<div class="player" id="playerBar">
+    <audio id="audio"></audio>
+    <button id="btnPlayBig" class="primary big" disabled title="Carregue uma música primeiro">▶ Play</button>
+    <button id="btnVideoBig" class="mp4 big" disabled title="Carregue uma música primeiro">🎬 Gerar MP4 1080p</button>
+    <button id="btnRetranscribe" disabled title="Transcrever de novo com o idioma selecionado acima">↻ Transcrever de novo</button>
+    <span class="time" id="timeLabel">00:00.0 / 00:00.0</span>
+    <input type="range" class="seek" id="seek" disabled min="0" max="1000" value="0" step="1" />
+    <span class="speed-label">Vel.</span>
+    <select id="speedSelect" title="Velocidade">
+      <option value="0.5">0.5x</option>
+      <option value="0.75">0.75x</option>
+      <option value="1" selected>1x</option>
+      <option value="1.25">1.25x</option>
+      <option value="1.5">1.5x</option>
+    </select>
+  </div>
+</div>
 
 <div class="modal-bg" id="helpModal">
   <div class="modal">
@@ -1525,7 +1548,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <p>
       <strong>Offset</strong> desloca todos os tempos.<br/>
       <strong>Reagrupar</strong> refaz as linhas com novos limites.<br/>
-      <strong>SRT/VTT</strong> para editores e outros teleprompters.<br/>
+      <strong>TXT/PDF</strong> com a letra completa.<br/>
       <strong>🎬 Gerar MP4 1080p</strong> cria vídeo 1920×1080 com o áudio original e a letra rolando sincronizada, pronto para baixar e usar depois.
     </p>
     <div class="row"><button id="btnCloseHelp" class="primary">Fechar</button></div>
@@ -1534,14 +1557,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <div class="modal-bg" id="devModal"><div class="modal" style="text-align:center">
 <img src="/logo.png" style="height:90px" alt="logo"/><h3>Desenvolvedor</h3>
-<p><strong style="color:#fff;font-size:1.05rem">Alan Hércules Alves Ferreira</strong><br/>SCHAID TECH · A Media Presenter TP — Auto v0.6</p>
+<p><strong style="color:#fff;font-size:1.05rem">Alan Hércules Alves Ferreira</strong><br/>SCHAID TECH · A Media Presenter TP — Auto v0.7</p>
 <p>📸 <a style="color:var(--highlight)" target="_blank" href="https://instagram.com/alan.coruja">instagram.com/alan.coruja</a><br/>
 🎵 <a style="color:var(--highlight)" target="_blank" href="https://tiktok.com/@alan.coruja">tiktok.com/@alan.coruja</a><br/>
 ▶️ <a style="color:var(--highlight)" target="_blank" href="https://youtube.com/@aitech9558">youtube.com/@aitech9558</a></p>
 <div class="row"><button id="btnCloseDev" class="primary">Fechar</button></div></div></div>
+<script>window.__TP_SETTINGS__ = __TP_SETTINGS_JSON__;</script>
 <script>
 (function () {
   const $ = (s) => document.querySelector(s);
+  // ajustes persistentes do programa desktop (arquivo local, sem navegador)
+  const _settings = window.__TP_SETTINGS__ || {};
+  const tpStore = {
+    get: (k) => (_settings[k] !== undefined ? String(_settings[k]) : null),
+    set: (k, v) => { _settings[k] = v;
+      fetch("/api/settings", {method:"POST", headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({[k]: v})}).catch(()=>{}); }
+  };
   const fileInput = $("#fileInput");
   const statusEl = $("#status");
   const emptyState = $("#emptyState");
@@ -1562,13 +1594,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   const qualitySelect = $("#qualitySelect");
   const vocabInput = $("#vocabInput");
   try{
-    if(localStorage.getItem("tpLang")) langSelect.value=localStorage.getItem("tpLang");
-    if(localStorage.getItem("tpQualityV6")) qualitySelect.value=localStorage.getItem("tpQualityV6");
-    if(localStorage.getItem("tpVocab")) vocabInput.value=localStorage.getItem("tpVocab");
+    if(tpStore.get("tpLang")) langSelect.value=tpStore.get("tpLang");
+    if(tpStore.get("tpQualityV6")) qualitySelect.value=tpStore.get("tpQualityV6");
+    if(tpStore.get("tpVocab")) vocabInput.value=tpStore.get("tpVocab");
   }catch(e){}
-  langSelect.addEventListener("change",()=>{try{localStorage.setItem("tpLang",langSelect.value);}catch(e){}});
-  qualitySelect.addEventListener("change",()=>{try{localStorage.setItem("tpQualityV6",qualitySelect.value);}catch(e){}});
-  vocabInput.addEventListener("change",()=>{try{localStorage.setItem("tpVocab",vocabInput.value);}catch(e){}});
+  langSelect.addEventListener("change",()=>{try{tpStore.set("tpLang",langSelect.value);}catch(e){}});
+  qualitySelect.addEventListener("change",()=>{try{tpStore.set("tpQualityV6",qualitySelect.value);}catch(e){}});
+  vocabInput.addEventListener("change",()=>{try{tpStore.set("tpVocab",vocabInput.value);}catch(e){}});
   const speedSelect = $("#speedSelect");
   const editPanel = $("#editPanel");
   const editList = $("#editList");
@@ -1580,7 +1612,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   let isSeeking = false;
   let karaoke = false;
   let mirror = false;
-  let fontScale = parseFloat(localStorage.getItem('tpFontScale'))||1;
+  let fontScale = Math.min(1.8, Math.max(0.6, parseFloat(tpStore.get('tpFontScale'))||1));
   let editMode = false;
   let animId = null; let telaoWin=null; let blackout=false;
   const bc=("BroadcastChannel" in window)?new BroadcastChannel("tp-auto-telao"):null;
@@ -1605,14 +1637,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
   function showLoading(show) {
     loadingState.style.display = show ? "flex" : "none";
     emptyState.style.display = show ? "none" : (jobId ? "none" : "flex");
-    if (show) {
-      tpWrap.classList.remove("visible");
-      playerBar.classList.remove("visible");
-      toolbar.classList.remove("visible");
-    }
+    if (show) { tpWrap.classList.remove("visible"); }
   }
   function enableUI(on) {
-    [btnPlay, btnStop, btnFs, btnEdit,$('#btnBlackout'),$('#btnCloseTelao')].forEach(b => b.disabled = !on);
+    [btnPlay, btnStop, btnFs, btnEdit,$('#btnBlackout'),$('#btnCloseTelao'),
+     $('#btnPlayBig'),$('#btnVideoBig'),$('#btnRetranscribe'),$('#btnVideo'),
+     $('#btnExportTxt'),$('#btnExportPdf'),seek].forEach(b => { if(b) b.disabled = !on; });
   }
 
   (async()=>{ // avisa se o modelo ainda está baixando/carregando
@@ -1639,7 +1669,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     pin(".transcribe-opts","--sticky-opts");
     pin(".steps","--sticky-steps");
     pin(".toolbar","--sticky-toolbar");
-    pin(".player","--sticky-player");
   }
   window.addEventListener("resize",setStickyOffsets);
   new MutationObserver(setStickyOffsets).observe(document.body,{attributes:true,subtree:true,attributeFilter:["class","style"]});
@@ -1784,7 +1813,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
   }
   function applyFontScale() {
-    document.documentElement.style.setProperty("--font-scale",fontScale); localStorage.setItem("tpFontScale",fontScale); broadcastState(); updateHighlight(audio.currentTime||0);
+    document.documentElement.style.setProperty("--font-scale",fontScale); tpStore.set("tpFontScale",fontScale); broadcastState(); updateHighlight(audio.currentTime||0);
   }
 
   function updateHighlight(t) {
@@ -1878,6 +1907,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
   async function listScreens(){
     const sel=$("#screenSelect");
     try{
+      const desk=await (await fetch("/api/screens")).json().catch(()=>null);
+      if(desk && desk.desktop){
+        window._screens=desk.screens; window._desktopScreens=true;
+        sel.innerHTML='<option value="">Telão: tela atual</option>';
+        desk.screens.forEach((sc,i)=>{
+          const o=document.createElement("option"); o.value=i;
+          o.textContent=(sc.isPrimary?"🖥 Notebook: ":"📺 HDMI externo: ")+(sc.label||("Tela "+(i+1)))+" "+sc.width+"×"+sc.height;
+          if(!sc.isPrimary) o.selected=true;
+          sel.appendChild(o);
+        });
+        setStatus(desk.screens.length>1?"📺 "+desk.screens.length+" telas encontradas — escolha a saída do telão e clique em 📺 Telão.":"Só a tela do notebook foi encontrada. Conecte o HDMI e clique em 📺 Telão de novo.");
+        return;
+      }
       if(!window.getScreenDetails) throw new Error("sem API");
       const det=await window.getScreenDetails();
       sel.innerHTML='<option value="">Telão: tela atual</option>';
@@ -1889,14 +1931,26 @@ HTML_PAGE = r"""<!DOCTYPE html>
       });
       window._screens=det.screens;
       setStatus(det.screens.length>1?"📺 "+det.screens.length+" telas encontradas — escolha a saída do telão e clique em 📺 Telão.":"Só a tela do notebook foi encontrada. Conecte o HDMI e clique em 📺 Telão de novo.");
-    }catch(e){ setStatus("Não consegui listar as telas (permissão do navegador). O telão abre na tela atual; arraste a janela para o HDMI e aperte F11/Esc."); }
+    }catch(e){ setStatus("Não consegui listar as telas. O telão abre na tela atual; arraste a janela para o HDMI e aperte F11/Esc."); }
   }
   $("#screenSelect").addEventListener("focus",listScreens);
   btnFs.addEventListener("click", toggleFs);
   async function toggleFs() {
-    if(telaoWin && !telaoWin.closed){ telaoWin.focus(); return; }
     if(!window._screens) await listScreens();
     const sel=$("#screenSelect"); const sc=(window._screens||[])[parseInt(sel.value)];
+    if(window._desktopScreens){
+      // janela de telão nativa do programa, na tela escolhida (HDMI)
+      const idx=(sel.value===""||isNaN(parseInt(sel.value)))?
+        Math.max(0,(window._screens||[]).findIndex(x=>x.isPrimary)):parseInt(sel.value);
+      await fetch("/api/telao/open",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({screen:idx})}).catch(()=>{});
+      telaoWin={closed:false,focus(){},close(){
+        fetch("/api/telao/close",{method:"POST"}).catch(()=>{}); this.closed=true; }};
+      setTimeout(()=>broadcastState(true),700);
+      setStatus("📺 Telão aberto"+(sc&&!sc.isPrimary?" no HDMI externo":"")+" — você controla daqui (moderador). Esc sai do fullscreen do telão.");
+      return;
+    }
+    if(telaoWin && !telaoWin.closed){ telaoWin.focus(); return; }
     let feat="popup=yes,width=1280,height=720";
     if(sc) feat+=" ,left="+sc.availLeft+",top="+sc.availTop+",width="+sc.availWidth+",height="+sc.availHeight;
     telaoWin=window.open("/telao","tpTelao",feat);
@@ -1910,7 +1964,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   $("#btnCloseTelao").addEventListener("click",()=>{ if(telaoWin&&!telaoWin.closed)telaoWin.close(); telaoWin=null; if(document.fullscreenElement)document.exitFullscreen(); document.body.classList.remove("fs"); setStatus("Telão desligado."); });
   $("#btnDev").addEventListener("click",()=>$("#devModal").classList.add("show"));
   $("#btnCloseDev").addEventListener("click",()=>$("#devModal").classList.remove("show"));
-  $("#btnQuit").addEventListener("click",async()=>{ if(confirm("Encerrar o A Media Presenter TP Auto?")){ await fetch("/api/shutdown",{method:"POST"}).catch(()=>{}); document.body.innerHTML="<div style='padding:60px;text-align:center;font-family:sans-serif'><h2>Programa encerrado. Pode fechar esta aba.</h2></div>"; }});
+  $("#btnQuit").addEventListener("click",async()=>{ if(confirm("Encerrar o A Media Presenter TP Auto?")){ await fetch("/api/shutdown",{method:"POST"}).catch(()=>{}); document.body.innerHTML="<div style='padding:60px;text-align:center;font-family:sans-serif'><h2>Programa encerrado.</h2></div>"; }});
   $("#btnExportPdf").addEventListener("click",(e)=>download("/api/export/"+jobId+"/pdf",e.currentTarget));
   document.addEventListener("fullscreenchange", () => {
     if (!document.fullscreenElement) document.body.classList.remove("fs");
@@ -1990,8 +2044,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (btn) { btn.disabled = false; btn.textContent = old; }
     }
   }
-  $("#btnExportSrt").addEventListener("click", (e) => download("/api/export/" + jobId + "/srt", e.currentTarget));
-  $("#btnExportVtt").addEventListener("click", (e) => download("/api/export/" + jobId + "/vtt", e.currentTarget));
   $("#btnExportTxt").addEventListener("click", (e) => download("/api/export/" + jobId + "/txt", e.currentTarget));
 
   function showMp4Progress(pct, detail, state) {
@@ -2012,8 +2064,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (!jobId) return;
     const btn=$("#btnVideo"), btnBig=$("#btnVideoBig");
     btn.disabled=true; btnBig.disabled=true;
-    showMp4Progress(0, "Preparando a geração do vídeo — não feche esta janela.");
-    $("#mp4Progress").scrollIntoView({behavior:"smooth", block:"nearest"});
+    $("#mp4Actions").style.display="none";
+    showMp4Progress(0, "Preparando a geração do vídeo — será salvo em Documentos/A_Media_Presenter_TP_Auto/Videos. Não feche esta janela.");
     try {
       let res=await fetch("/api/job/"+jobId+"/video",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({width:1920,height:1080,fps:30})});
       if(!res.ok){const e=await res.json().catch(()=>({}));throw new Error(e.detail||"Falha ao iniciar");}
@@ -2022,9 +2074,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if(!res.ok) throw new Error("Falha ao consultar progresso");
         const st=await res.json();
         if(st.status==="done"){
-          showMp4Progress(100, "Vídeo 1920×1080 gerado — o download começa automaticamente.", "done");
-          setStatus('✅ Vídeo MP4 pronto (1920×1080) — <a href="'+st.url+'" download="'+st.filename+'" style="color:var(--highlight);font-weight:bold">⬇ Baixar MP4</a>');
-          const a=document.createElement("a"); a.href=st.url; a.download=st.filename; a.click();
+          showMp4Progress(100, "Vídeo 1920×1080 gerado e salvo na pasta abaixo.", "done");
+          $("#mp4Path").textContent="💾 "+(st.path||st.filename);
+          $("#mp4Actions").style.display="flex";
+          setStatus("✅ Vídeo MP4 pronto (1920×1080) — salvo em <strong>"+(st.path||st.folder||"")+"</strong>");
           break;
         }
         if(st.status==="error") throw new Error(st.error||"Falha ao gerar vídeo");
@@ -2043,6 +2096,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
     finally{ btn.disabled=false; btnBig.disabled=false; }
   });
 
+  async function openMp4(kind){
+    if(!jobId) return;
+    try{
+      const res=await fetch("/api/job/"+jobId+"/video/"+kind,{method:"POST"});
+      if(!res.ok){const e=await res.json().catch(()=>({}));throw new Error(e.detail||"Não consegui abrir");}
+    }catch(e){ setStatus("❌ "+e.message,true); }
+  }
+  $("#btnOpenMp4Folder").addEventListener("click",()=>openMp4("open-folder"));
+  $("#btnOpenMp4File").addEventListener("click",()=>openMp4("open-file"));
   btnEdit.addEventListener("click", () => {
     editMode = !editMode;
     editPanel.classList.toggle("visible", editMode);
@@ -2139,53 +2201,273 @@ HTML_PAGE = r"""<!DOCTYPE html>
 """
 
 
-def _free_port(start: int = 8765) -> int:
-    for port in range(start, start + 20):
-        with socket.socket() as sock:
-            try:
-                sock.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
+
+# ---------------------------------------------------------------------------
+# v0.7: programa desktop offline (janela própria, sem navegador/URL visível)
+# O servidor FastAPI continua existindo, mas só por dentro: porta aleatória
+# em 127.0.0.1, invisível para o Alan. A janela é PySide6 + QWebEngineView
+# (Chromium embutido): mesmo comportamento no Windows e no Mac — telão
+# HDMI, BroadcastChannel moderador↔telão, downloads e fullscreen iguais.
+# pywebview foi descartado: no Mac ele usa WKWebView (Safari), que não tem
+# a API de telas e quebraria a escolha da saída HDMI. O preço do
+# QWebEngine é tamanho: o executável cresce bastante (Chromium embutido).
+# ---------------------------------------------------------------------------
+
+def _random_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
 
 
-def _already_running():
-    """Se já houver um TP Auto aberto, devolve a URL dele (instância única)."""
-    import urllib.request
-    for port in range(8765, 8785):
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=0.3) as r:
-                if b"A Media Presenter TP" in r.read():
-                    return f"http://127.0.0.1:{port}"
-        except Exception:
-            continue
-    return None
-
-if __name__ == "__main__":
-    # executável limpo (--windowed/--noconsole, sem tela preta): log em arquivo
+def _setup_logging():
+    """Executável limpo (--windowed/--noconsole, sem tela preta): log em arquivo."""
     try:
-        _logdir=Path.home()/"Documents"/"A_Media_Presenter_TP_Auto"
-        _logdir.mkdir(parents=True,exist_ok=True)
-        _logfile=_logdir/"tp_auto.log"
-        if _logfile.exists() and _logfile.stat().st_size>2_000_000:
-            _logfile.write_text("",encoding="utf-8")
-        _lf=open(_logfile,"a",encoding="utf-8",buffering=1)
-        sys.stdout=_lf; sys.stderr=_lf
+        logdir = Path.home() / "Documents" / "A_Media_Presenter_TP_Auto"
+        logdir.mkdir(parents=True, exist_ok=True)
+        logfile = logdir / "tp_auto.log"
+        if logfile.exists() and logfile.stat().st_size > 2_000_000:
+            logfile.write_text("", encoding="utf-8")
+        lf = open(logfile, "a", encoding="utf-8", buffering=1)
+        sys.stdout = lf
+        sys.stderr = lf
     except Exception:
         pass
-    existing=_already_running()
-    if existing:
-        webbrowser.open(existing)
-        sys.exit(0)
+
+
+def _start_internal_server():
+    """Sobe o servidor interno invisível e espera responder. Devolve a URL
+    interna (nunca mostrada ao usuário)."""
+    global _server
+    import urllib.request
     import uvicorn
-    port = _free_port(8765)
+    port = _random_port()
     url = f"http://127.0.0.1:{port}"
-    print(f"\n{APP_NAME} v{VERSION} — {url}", flush=True)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    _server = uvicorn.Server(config)
+    threading.Thread(target=_server.run, daemon=True).start()
+    for _ in range(100):
+        try:
+            with urllib.request.urlopen(url + "/api/health", timeout=0.5) as r:
+                if r.status == 200:
+                    return url
+        except Exception:
+            time.sleep(0.1)
+    return url
+
+
+def _run_desktop() -> int:
+    from PySide6.QtCore import Qt, QTimer, QUrl, QStandardPaths
+    from PySide6.QtGui import QIcon, QGuiApplication, QDesktopServices, QColor
+    from PySide6.QtNetwork import QLocalServer, QLocalSocket
+    from PySide6.QtWidgets import QApplication, QMainWindow
+    from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile,
+                                         QWebEngineSettings)
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+
+    qt_app = QApplication(sys.argv)
+    qt_app.setApplicationName(APP_NAME)
+    qt_app.setApplicationDisplayName(APP_NAME)
+    icon_path = _resource("a_media_presenter_tp_logo.png")
+    if icon_path.exists():
+        qt_app.setWindowIcon(QIcon(str(icon_path)))
+
+    # instância única: abrir de novo só traz a janela existente para a frente
+    single_name = "A_Media_Presenter_TP_Auto_single"
+    probe = QLocalSocket()
+    probe.connectToServer(single_name)
+    if probe.waitForConnected(300):
+        probe.write(b"show")
+        probe.flush()
+        probe.waitForBytesWritten(300)
+        return 0
+    QLocalServer.removeServer(single_name)
+    single_server = QLocalServer()
+    single_server.listen(single_name)
+
+    url = _start_internal_server()
     threading.Thread(target=preload_model, daemon=True).start()
-    threading.Timer(0.8, lambda: webbrowser.open(url)).start()
-    config=uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    _server=uvicorn.Server(config)
-    _server.run()
+
+    profile = QWebEngineProfile("tp-auto", qt_app)
+    base_dir = Path.home() / "Documents" / "A_Media_Presenter_TP_Auto" / "webprofile"
+    try:
+        base_dir.mkdir(parents=True, exist_ok=True)
+        profile.setPersistentStoragePath(str(base_dir))
+        profile.setCachePath(str(base_dir / "cache"))
+    except Exception:
+        pass
+    profile.setPersistentCookiesPolicy(
+        QWebEngineProfile.PersistentCookiesPolicy.AllowPersistentCookies)
+    settings = profile.settings()
+    settings.setAttribute(
+        QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
+    settings.setAttribute(
+        QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+    settings.setAttribute(
+        QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
+
+    downloads_dir = QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.DownloadLocation) or str(Path.home() / "Downloads")
+
+    def _on_download(item):
+        try:
+            item.setDownloadDirectory(downloads_dir)
+            item.accept()
+        except Exception:
+            pass
+    profile.downloadRequested.connect(_on_download)
+
+    telao = {"window": None}
+
+    class Page(QWebEnginePage):
+        def acceptNavigationRequest(self, nav_url, nav_type, is_main_frame):
+            # links externos (redes do desenvolvedor) abrem no navegador do
+            # sistema; o programa em si nunca sai da janela
+            host = nav_url.host()
+            if nav_url.scheme() in ("http", "https") and host not in ("127.0.0.1", "localhost"):
+                QDesktopServices.openUrl(nav_url)
+                return False
+            return super().acceptNavigationRequest(nav_url, nav_type, is_main_frame)
+
+        def createWindow(self, win_type):
+            # window.open interno (ex.: telão em modo dev) vira janela do programa
+            win = QMainWindow()
+            view = QWebEngineView(win)
+            view.setPage(Page(profile, view))
+            win.setCentralWidget(view)
+            win.setWindowTitle(APP_NAME + " — Telão")
+            if icon_path.exists():
+                win.setWindowIcon(QIcon(str(icon_path)))
+            _wire_fullscreen(win, view)
+            win.resize(1280, 720)
+            win.show()
+            win._view = view  # mantém referência viva
+            return view.page()
+
+    def _wire_fullscreen(win, view):
+        def _fs(req):
+            try:
+                req.accept()
+                if req.toggleOn():
+                    win.showFullScreen()
+                else:
+                    win.showNormal()
+            except Exception:
+                pass
+        view.page().fullScreenRequested.connect(_fs)
+
+    def _screens_data():
+        screens = []
+        primary = QGuiApplication.primaryScreen()
+        for scr in QGuiApplication.screens():
+            geo, avail = scr.geometry(), scr.availableGeometry()
+            screens.append({
+                "label": scr.name(), "width": geo.width(), "height": geo.height(),
+                "availLeft": avail.x(), "availTop": avail.y(),
+                "availWidth": avail.width(), "availHeight": avail.height(),
+                "isPrimary": scr is primary,
+            })
+        return screens
+
+    def _refresh_screens():
+        global _DESKTOP_SCREENS
+        _DESKTOP_SCREENS = _screens_data()
+
+    _refresh_screens()
+    qt_app.screenAdded.connect(lambda *_: _refresh_screens())
+    qt_app.screenRemoved.connect(lambda *_: _refresh_screens())
+
+    class MainWindow(QMainWindow):
+        def closeEvent(self, event):
+            # fechar a janela encerra o programa (servidor interno junto)
+            try:
+                if telao["window"] is not None:
+                    telao["window"].close()
+            except Exception:
+                pass
+            if _server is not None:
+                _server.should_exit = True
+            super().closeEvent(event)
+
+    window = MainWindow()
+    window.setWindowTitle(APP_NAME)
+    if icon_path.exists():
+        window.setWindowIcon(QIcon(str(icon_path)))
+    view = QWebEngineView(window)
+    view.setPage(Page(profile, view))
+    view.page().setBackgroundColor(QColor("#0d1117"))
+    _wire_fullscreen(window, view)
+    window.setCentralWidget(view)
+    window.resize(1440, 900)
+    view.load(QUrl(url + "/"))
+    window.showMaximized()
+
+    def _raise_window():
+        window.showMaximized()
+        window.raise_()
+        window.activateWindow()
+    single_server.newConnection.connect(
+        lambda: (single_server.nextPendingConnection(), _raise_window()))
+
+    def _open_telao(screen_idx):
+        screens = QGuiApplication.screens()
+        if not screens:
+            return
+        idx = screen_idx if isinstance(screen_idx, int) and 0 <= screen_idx < len(screens) else 0
+        scr = screens[idx]
+        if telao["window"] is None:
+            win = QMainWindow()
+            tview = QWebEngineView(win)
+            tview.setPage(Page(profile, tview))
+            tview.page().setBackgroundColor(QColor("#05070a"))
+            _wire_fullscreen(win, tview)
+            win.setCentralWidget(tview)
+            win.setWindowTitle(APP_NAME + " — Telão")
+            if icon_path.exists():
+                win.setWindowIcon(QIcon(str(icon_path)))
+            win._view = tview
+            orig_close = win.closeEvent
+            def _close_event(event, _orig=orig_close):
+                _TELAO_OPEN["open"] = False
+                telao["window"] = None
+                _orig(event)
+            win.closeEvent = _close_event
+            telao["window"] = win
+            tview.load(QUrl(url + "/telao"))
+        win = telao["window"]
+        win.setGeometry(scr.geometry())
+        win.showFullScreen()
+        win.raise_()
+        _TELAO_OPEN["open"] = True
+
+    def _poll():
+        # comandos do moderador (abrir/fechar telão) + botão Encerrar
+        action = _TELAO_CMD.get("action")
+        if action == "open":
+            _TELAO_CMD["action"] = None
+            _open_telao(_TELAO_CMD.get("screen"))
+        elif action == "close":
+            _TELAO_CMD["action"] = None
+            if telao["window"] is not None:
+                telao["window"].close()
+        if _server is not None and _server.should_exit:
+            qt_app.quit()
+
+    timer = QTimer()
+    timer.timeout.connect(_poll)
+    timer.start(250)
+    return qt_app.exec()
+
+
+if __name__ == "__main__":
+    _setup_logging()
+    if "--browser" in sys.argv:
+        # só para desenvolvimento/teste: o programa entregue é a janela desktop
+        import webbrowser
+        _url = _start_internal_server()
+        threading.Thread(target=preload_model, daemon=True).start()
+        print(f"\n{APP_NAME} v{VERSION} — {_url} (modo dev)", flush=True)
+        webbrowser.open(_url)
+        while _server is not None and not _server.should_exit:
+            time.sleep(0.5)
+    else:
+        sys.exit(_run_desktop())
