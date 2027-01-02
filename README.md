@@ -25,7 +25,7 @@ executável. É um **programa desktop offline, em janela própria maximizada**
 Por dentro ele usa um servidor interno invisível em porta aleatória; nada
 disso aparece na tela. Fechar a janela encerra o programa. O ffmpeg já vai
 embutido. Como a janela usa Chromium embutido (para o telão HDMI funcionar
-igual no Windows e no Mac), o executável da v0.7 é maior que o das versões
+igual no Windows e no Mac), o executável é maior que o das versões
 anteriores.
 
 - Windows: se o SmartScreen avisar, **Mais informações → Executar assim mesmo**.
@@ -143,3 +143,18 @@ qualquer programa), mas a v0.5 ataca os erros tipo *basoura/barrendo*:
 - Tecnologia embarcada auditada: Whisper local + ffmpeg embutido continuam;
   saiu o navegador externo. O executável cresce por embutir o Chromium —
   é o preço de telão/comportamento iguais no Windows e no Mac.
+
+
+## v0.8 — rolagem mais suave e centro somente branco
+
+Sugestões do Luiz Pedroni, aplicadas igual na janela principal, no telão
+e no MP4 gerado:
+
+- **Movimento mais suave**: a letra desliza continuamente até a próxima
+  linha (curva sem tranco no início/fim), em vez de pular quando a linha
+  troca. O telão acompanha quadro a quadro entre as sincronizações.
+- **Sem cor de fundo no centro**: saiu o fundo verde atrás da linha
+  atual. A linha do centro fica **somente branca** (maior e em negrito),
+  as vizinhas em cinza claro e as já cantadas mais apagadas.
+- **Karaoke legível só em branco**: palavra que vem apagada, já cantada
+  branca suave e palavra ativa branca pura, em negrito e sublinhada.

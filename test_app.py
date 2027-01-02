@@ -114,7 +114,7 @@ def test_v04():
     html=c.get("/").text
     for needle in ["btnBlackout","Desligar telão","screenSelect","getScreenDetails","btnExportPdf","btnDev","Desenvolvedor","btnQuit","--font-scale","BroadcastChannel"]:
         assert needle in html, needle
-    assert "calc(1.7rem * var(--font-scale))" in html
+    assert "calc(1.85rem * var(--font-scale))" in html
     assert c.get("/telao").status_code==200 and "BroadcastChannel" in c.get("/telao").text
     A.JOBS["pdfjob"]={"filename":"musica.mp3","audio_path":"x","audio_ext":".mp3","result":{"language":"pt","duration":65,"lines":[{"text":"linha um da letra","start":0,"end":2,"words":[]},{"text":"linha dois","start":3,"end":5,"words":[]}],"words":[],"text":"linha um linha dois"}}
     r=c.get("/api/export/pdfjob/pdf"); assert r.status_code==200 and r.content[:4]==b"%PDF", r.status_code
@@ -122,11 +122,11 @@ def test_v04():
 test_v04()
 
 # --- v0.4.2: faixa de progresso do MP4 bem visível, % grande ---
-assert tp.VERSION == "0.7", tp.VERSION
+assert tp.VERSION == "0.8", tp.VERSION
 html = c.get("/").text
 for frag in ['id="mp4Progress"', 'id="mp4ProgressPct"', 'id="mp4ProgressBar"',
              'id="mp4ProgressTrack"', 'role="progressbar"', "showMp4Progress",
-             "font-size:3.2rem", "height:34px", "v0.7",
+             "font-size:3.2rem", "height:34px", "v0.8",
              "btnBig.disabled=true", "Quadro "]:
     assert frag in html, frag
 print("OK v0.4.2: faixa de progresso MP4 visível, % grande (3.2rem), barra 34px")
@@ -220,7 +220,7 @@ assert c.put("/api/job/pending/lines",json={"lines":[]}).status_code==409
 src=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),"app.py")).read()
 assert src.count("_no_window_kwargs()")>=3 and "CREATE_NO_WINDOW" in src
 assert "pydub" not in src
-assert c.get("/api/health").json()["version"]=="0.7"
+assert c.get("/api/health").json()["version"]=="0.8"
 assert c.get("/api/model/status").status_code==200
 for wf in ["build-windows.yml","build-macos.yml"]:
     w=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),"upload","workflows",wf)).read()
@@ -273,3 +273,34 @@ for wf in ["build-windows.yml", "build-macos.yml"]:
     w = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "upload", "workflows", wf)).read()
     assert "--collect-all PySide6" in w and "--windowed" in w and "--noconsole" in w, wf
 print("OK v0.7: desktop QWebEngine maximizado, dock fixo Play/MP4, sem SRT/VTT, MP4 em", tp.OUTPUT_VIDEO_DIR)
+
+
+# --- v0.8: rolagem suave + centro somente branco, sem fundo colorido ---
+html = c.get("/").text
+telao = c.get("/telao").text
+for page in (html, telao):
+    assert ".line.current" in page and "color: #fff" in page or "color:#fff" in page
+    assert "background: transparent" in page or "background:transparent" in page
+    assert "rgba(63,185,80,.12)" not in page
+    assert "smootherstep" in page and "scrollFraction" in page
+    assert "kw.done" in page and "text-decoration:underline" in page or "text-decoration: underline" in page
+assert "requestAnimationFrame(frame)" in telao and "baseTime" in telao  # telão extrapola entre sincronizações
+assert "Math.exp(-dt/.09)" in html and "Math.exp(-dt/.09)" in telao
+assert "transition: transform 0.1s linear" not in html
+assert "transition:transform .1s linear" not in telao
+_lines = [{"start": 0}, {"start": 4}, {"start": 6}]
+assert tp._scroll_fraction(_lines, 0) == (0, 0.0)
+assert tp._scroll_fraction(_lines, 2.6) == (0, 0.0)
+_mid = tp._scroll_fraction(_lines, 3.3)[1]
+assert 0.49 < _mid < 0.51, _mid
+assert tp._scroll_fraction(_lines, 4) == (1, 1.0)
+assert tp._scroll_fraction(_lines, 6) == (2, 2.0)
+# MP4: nenhum retângulo verde atrás da linha do centro no quadro gerado
+_frame = Image.open(frame).convert("RGB")
+_center_band = _frame.crop((300, 470, 1700, 610))
+_green_bg = sum(1 for px in _center_band.getdata()
+                if px[1] > 55 and px[1] > px[0] + 18 and px[1] > px[2] + 18)
+assert _green_bg == 0, f"fundo verde no centro do MP4: {_green_bg} pixels"
+_src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")).read()
+assert "fill=(24,42,30)" not in _src and "(210,168,255)" not in _src
+print("OK v0.8: rolagem contínua UI/telão/MP4, centro branco sem fundo, karaoke sublinhado")

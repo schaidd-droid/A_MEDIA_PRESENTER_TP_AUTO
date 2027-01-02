@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-A Media Presenter TP — Auto (v0.7)
+A Media Presenter TP — Auto (v0.8)
 Teleprompter sincronizado com transcrição automática + ferramentas.
 
 Funcionalidades:
   • Transcrição automática (Whisper) só com o MP3
   • Linhas de teleprompter agrupadas por ritmo/pausas
   • Rolagem sincronizada + seta lateral
-  • Destaque de linha e modo karaoke (palavra a palavra)
+  • Linha do centro somente branca, sem cor de fundo; karaoke legível
+  • Rolagem contínua e suave (UI, telão e MP4)
   • Edição manual de texto e tempos
   • Offset global, velocidade de reprodução
   • Espelho, tamanho da fonte
@@ -81,7 +82,7 @@ def _resource(name: str) -> Path:
 # Configuração
 # ---------------------------------------------------------------------------
 APP_NAME = "A Media Presenter TP — Auto"
-VERSION = "0.7"
+VERSION = "0.8"
 
 WHISPER_MODEL_SIZE = "small"  # padrão equilibrado (v0.6)
 WHISPER_DEVICE = "cpu"
@@ -958,6 +959,38 @@ def _fit_font(draw,text,maker,size,max_w):
         size-=4
     return maker(size)
 
+def _smootherstep(x: float) -> float:
+    """Curva 0→1 com velocidade zero nas pontas (sem tranco no início/fim)."""
+    x = max(0.0, min(1.0, float(x)))
+    return x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+
+def _scroll_fraction(lines: list[dict], t: float) -> tuple[int, float]:
+    """Posição fracionária da rolagem no instante t.
+
+    A linha atual fica parada no centro no começo e desliza continuamente
+    até a próxima, chegando exatamente quando ela começa. Em intervalos
+    longos, o deslize é limitado aos últimos 1,4 s; em linhas curtas, usa
+    a maior parte do intervalo. A mesma regra vale para UI, telão e MP4.
+    """
+    if not lines:
+        return 0, 0.0
+    cur = 0
+    for i, ln in enumerate(lines):
+        if float(ln.get("start", 0)) <= t:
+            cur = i
+        else:
+            break
+    if cur + 1 >= len(lines):
+        return cur, float(cur)
+    start = float(lines[cur].get("start", 0))
+    nxt = float(lines[cur + 1].get("start", start))
+    interval = max(0.05, nxt - start)
+    glide = min(1.4, max(0.28, interval * 0.78))
+    glide_start = nxt - glide
+    if t <= glide_start:
+        return cur, float(cur)
+    return cur, cur + _smootherstep((t - glide_start) / glide)
+
 def _render_video(job_id: str, width: int, height: int, fps: int) -> None:
     st=VIDEO_JOBS[job_id]
     try:
@@ -979,16 +1012,8 @@ def _render_video(job_id: str, width: int, height: int, fps: int) -> None:
         spacing=int(118*scale); cx=width//2; cy=height//2
         for f in range(total):
             t=f/fps
-            cur=0
-            for i,ln in enumerate(lines):
-                if float(ln["start"])<=t: cur=i
-                else: break
-            # rolagem suave: transiciona p/ próxima linha nos 0,5s antes dela
-            frac=float(cur)
-            if cur+1<len(lines):
-                nxt=float(lines[cur+1]["start"]); remain=nxt-t
-                if 0<remain<0.5:
-                    x=1-remain/0.5; frac=cur+x*x*(3-2*x)
+            # v0.8: rolagem contínua (mesma curva da UI/telão), sem salto
+            cur, frac = _scroll_fraction(lines, t)
             img=Image.new("RGB",(width,height),(10,12,18)); draw=ImageDraw.Draw(img)
             # MP4 final limpo: sem nome do programa no canto superior esquerdo
             # seta lateral
@@ -997,25 +1022,32 @@ def _render_video(job_id: str, width: int, height: int, fps: int) -> None:
                 y=cy+(i-frac)*spacing
                 if y<-spacing or y>height+spacing: continue
                 text=str(ln["text"]); is_cur=(i==cur)
-                if is_cur:
-                    draw.rounded_rectangle([int(110*scale),y-int(58*scale),width-int(60*scale),y+int(58*scale)],radius=int(18*scale),fill=(24,42,30))
-                    fnt=_fit_font(draw,text,bold,64,width-int(260*scale))
-                    words=ln.get("words") or []
-                    if words:
-                        widths=[]
-                        for w in words:
-                            b=draw.textbbox((0,0),str(w["word"])+" ",font=fnt); widths.append(b[2]-b[0])
-                        x=cx-sum(widths)//2
-                        for w,ww in zip(words,widths):
-                            done=t>=float(w.get("start",0)); active=float(w.get("start",0))<=t<float(w.get("end",0))
-                            col=(210,168,255) if active else ((63,185,80) if done else (230,237,243))
-                            draw.text((x,y),str(w["word"]),font=fnt,fill=col,anchor="lm"); x+=ww
-                    else:
-                        draw.text((cx,y),text,font=fnt,fill=(63,185,80),anchor="mm")
+                # v0.8: centro somente branco, SEM retângulo/cor de fundo.
+                # Tamanho e brilho variam continuamente com a distância do
+                # centro, para não haver "pulo" quando a linha troca.
+                proximity=max(0.0,1.0-abs(i-frac))
+                size=int(round(44+20*proximity))
+                shade=int(round(92+163*(proximity**0.72)))
+                fnt=_fit_font(draw,text,bold if proximity>0.45 else reg,size,width-int(260*scale))
+                words=ln.get("words") or []
+                if is_cur and words:
+                    widths=[]
+                    for w in words:
+                        b=draw.textbbox((0,0),str(w["word"])+" ",font=fnt); widths.append(b[2]-b[0])
+                    x=cx-sum(widths)//2
+                    for w,ww in zip(words,widths):
+                        done=t>=float(w.get("start",0)); active=float(w.get("start",0))<=t<float(w.get("end",0))
+                        # karaoke só em tons de branco: próxima apagada,
+                        # já cantada branca suave, ativa branca pura sublinhada
+                        col=(255,255,255) if active else ((232,232,232) if done else (150,150,150))
+                        draw.text((x,y),str(w["word"]),font=fnt,fill=col,anchor="lm")
+                        if active:
+                            bbox=draw.textbbox((x,y),str(w["word"]),font=fnt,anchor="lm")
+                            uy=min(height-8,bbox[3]+int(8*scale))
+                            draw.line([(bbox[0],uy),(bbox[2],uy)],fill=(255,255,255),width=max(2,int(4*scale)))
+                        x+=ww
                 else:
-                    dist=min(3,abs(i-cur)); shade=[150,115,85,60][dist]
-                    fnt=_fit_font(draw,text,reg,44,width-int(300*scale))
-                    draw.text((cx,y),text,font=fnt,fill=(shade,shade+8,shade+16),anchor="mm")
+                    draw.text((cx,y),text,font=fnt,fill=(shade,shade,shade),anchor="mm")
             bar_y=height-int(42*scale)
             draw.rounded_rectangle([int(60*scale),bar_y,width-int(60*scale),bar_y+int(12*scale)],radius=6,fill=(40,45,55))
             bw=int((t/duration)*(width-int(120*scale)))
@@ -1109,28 +1141,46 @@ TELA0_PAGE = r"""<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><
 <style>:root{--font-scale:1}body{margin:0;background:#05070a;color:#8b949e;font-family:"Segoe UI",system-ui,sans-serif;overflow:hidden}
 #wrap{height:100vh;display:flex;align-items:center}#arrow{width:70px;text-align:center;font-size:2.6rem;color:#f0883e}
 #scroll{flex:1;overflow:hidden;height:100vh;mask-image:linear-gradient(to bottom,transparent,black 15%,black 85%,transparent)}
-#content{padding:45vh 30px;transition:transform .1s linear}.line{font-size:calc(2.3rem*var(--font-scale));line-height:1.5;text-align:center;padding:8px;border-radius:8px}
-.line.near{color:#c9d1d9;font-size:calc(2.4rem*var(--font-scale))}.line.current{color:#3fb950;background:rgba(63,185,80,.12);font-size:calc(2.7rem*var(--font-scale));font-weight:700}
-.line.past{color:#484f58}.kw.on{color:#d2a8ff;font-weight:700}
+#content{padding:45vh 30px;will-change:transform}.line{font-size:calc(2.45rem*var(--font-scale));line-height:1.5;text-align:center;padding:8px;border-radius:8px;transition:color .35s ease,opacity .35s ease,transform .5s cubic-bezier(.22,.61,.36,1)}
+.line.near{color:#c9d1d9}.line.current{color:#fff;background:transparent;font-weight:700;transform:scale(1.1)}
+.line.past{color:#6e7681}.line.current .kw{color:rgba(255,255,255,.48);transition:color .18s ease}.line.current .kw.done{color:rgba(255,255,255,.9)}
+.line.current .kw.on{color:#fff;font-weight:800;text-decoration:underline;text-underline-offset:.14em;text-decoration-thickness:.055em}
 #black{position:fixed;inset:0;background:#000;display:none;z-index:9}
+body.mirror .line{transform:scaleX(-1)}body.mirror .line.current{transform:scale(-1.1,1.1)}
 #hint{position:fixed;bottom:14px;left:0;right:0;text-align:center;color:#484f58;font-size:.9rem}</style></head>
 <body><div id="black"></div><div id="wrap"><div id="arrow">▶</div><div id="scroll"><div id="content"><div class="line current">Aguardando o moderador…</div></div></div></div>
 <div id="hint">Clique aqui para tela cheia · Esc sai do fullscreen</div>
 <script>
-let lines=[],karaoke=false;const bc=new BroadcastChannel("tp-auto-telao");
+let lines=[],karaoke=false,playing=false,rate=1,baseTime=0,baseStamp=performance.now(),scrollY=null,lastFrame=performance.now(),mirror=false;
+const bc=new BroadcastChannel("tp-auto-telao");
 function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;")}
+function smootherstep(x){x=Math.max(0,Math.min(1,x));return x*x*x*(x*(x*6-15)+10)}
+function scrollFraction(t){if(!lines.length)return[0,0];let idx=0;lines.forEach((l,i)=>{if(l.start<=t)idx=i});
+ if(idx+1>=lines.length)return[idx,idx];const start=lines[idx].start,nxt=lines[idx+1].start,interval=Math.max(.05,nxt-start);
+ const glide=Math.min(1.4,Math.max(.28,interval*.78)),glideStart=nxt-glide;
+ return[idx,t<=glideStart?idx:idx+smootherstep((t-glideStart)/glide)];}
 function render(){const c=document.getElementById("content");c.innerHTML=lines.map(ln=>
- '<div class="line">'+(karaoke&&ln.words&&ln.words.length?ln.words.map(w=>'<span class="kw" data-ws="'+w.start+'" data-we="'+w.end+'">'+esc(w.word)+'</span>').join(" "):esc(ln.text))+'</div>').join("");}
-function show(t){if(!lines.length)return;let idx=0;lines.forEach((l,i)=>{if(l.start<=t)idx=i});
- document.querySelectorAll(".line").forEach((el,i)=>{el.className="line"+(i===idx?" current":Math.abs(i-idx)===1?" near":i<idx?" past":"");
-  el.querySelectorAll(".kw").forEach(sp=>sp.classList.toggle("on",t>=+sp.dataset.ws&&t<+sp.dataset.we+.05));});
- const cur=document.querySelectorAll(".line")[idx];if(cur){const y=cur.offsetTop-innerHeight/2+cur.offsetHeight/2;
- document.getElementById("content").style.transform="translateY("+(-y)+"px)";}}
+ '<div class="line">'+(karaoke&&ln.words&&ln.words.length?ln.words.map(w=>'<span class="kw" data-ws="'+w.start+'" data-we="'+w.end+'">'+esc(w.word)+'</span>').join(" "):esc(ln.text))+'</div>').join("");scrollY=null;}
+function show(t,now,snap){if(!lines.length)return;const pos=scrollFraction(t),idx=pos[0],frac=pos[1],els=document.querySelectorAll(".line");
+ els.forEach((el,i)=>{el.className="line"+(i===idx?" current":Math.abs(i-idx)===1?" near":i<idx?" past":"");
+  el.querySelectorAll(".kw").forEach(sp=>{const ws=+sp.dataset.ws,we=+sp.dataset.we;
+   sp.classList.toggle("on",t>=ws&&t<we+.05);sp.classList.toggle("done",t>=we+.05);});});
+ const a=els[idx],b=els[Math.min(idx+1,els.length-1)];if(!a||!b)return;
+ const centerA=a.offsetTop+a.offsetHeight/2,centerB=b.offsetTop+b.offsetHeight/2;
+ const target=centerA+(centerB-centerA)*(frac-idx)-innerHeight/2;
+ const dt=Math.min(.05,Math.max(.001,(now-lastFrame)/1000));lastFrame=now;
+ if(snap||scrollY===null||Math.abs(target-scrollY)>innerHeight*1.5)scrollY=target;
+ else scrollY+=(target-scrollY)*(1-Math.exp(-dt/.09));
+ document.body.classList.toggle("mirror",mirror);
+ document.getElementById("content").style.transform=(mirror?"scaleX(-1) ":"")+"translateY("+(-scrollY)+"px)";}
+function frame(now){const t=baseTime+(playing?(now-baseStamp)/1000*rate:0);show(t,now,!playing);requestAnimationFrame(frame)}
+requestAnimationFrame(frame);
 bc.onmessage=e=>{const d=e.data;if(!d||d.type!=="state")return;
  const changed=(d.lines!==undefined)||d.karaoke!==karaoke;
- if(d.lines!==undefined)lines=d.lines||[];karaoke=d.karaoke;document.documentElement.style.setProperty("--font-scale",d.fontScale||1);
+ if(d.lines!==undefined)lines=d.lines||[];karaoke=d.karaoke;playing=!!d.playing;rate=d.rate||1;mirror=!!d.mirror;
+ baseTime=d.time||0;baseStamp=performance.now();document.documentElement.style.setProperty("--font-scale",d.fontScale||1);
  document.getElementById("black").style.display=d.blackout?"block":"none";
- if(changed)render();show(d.time||0);};
+ if(changed)render();show(baseTime,performance.now(),!playing);};
 bc.postMessage({type:"hello"});
 document.body.addEventListener("click",()=>{if(!document.fullscreenElement)document.documentElement.requestFullscreen().catch(()=>{})});
 document.addEventListener("keydown",e=>{if(e.code==="Escape"&&document.fullscreenElement)document.exitFullscreen();});
@@ -1222,22 +1272,26 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .tp-content {
     position: absolute; left: 0; right: 24px; top: 0;
-    padding: 42vh 16px; transition: transform 0.1s linear; will-change: transform;
+    padding: 42vh 16px; will-change: transform; /* v0.8: movimento interpolado no rAF, sem salto */
   }
   .line {
-    font-size: calc(1.7rem * var(--font-scale)); line-height: 1.5; padding: 8px 14px; margin: 3px 0;
-    border-radius: 8px; color: var(--dim);
-    transition: color .15s, background .15s, transform .15s, font-size .15s;
+    font-size: calc(1.85rem * var(--font-scale)); line-height: 1.5; padding: 8px 14px; margin: 3px 0;
+    border-radius: 8px; color: var(--dim); background: transparent;
+    transition: color .35s ease, opacity .35s ease, transform .5s cubic-bezier(.22,.61,.36,1);
     text-align: center; cursor: default;
   }
-  .line.near { color: #c9d1d9; font-size: calc(1.8rem * var(--font-scale)); }
+  .line.near { color: #c9d1d9; }
   .line.current {
-    color: var(--current); background: rgba(63,185,80,.12);
-    font-size: calc(2.05rem * var(--font-scale)); font-weight: 600;
+    /* v0.8 (sugestão do Luiz): centro somente branco, sem cor de fundo */
+    color: #fff; background: transparent; font-weight: 700; transform: scale(1.1);
   }
-  .line.past { color: #484f58; }
-  .line .kw { color: inherit; }
-  .line .kw.on { color: var(--word); font-weight: 700; }
+  .line.past { color: #6e7681; }
+  .line.current .kw { color: rgba(255,255,255,.48); transition: color .18s ease; }
+  .line.current .kw.done { color: rgba(255,255,255,.9); }
+  .line.current .kw.on {
+    color: #fff; font-weight: 800; text-decoration: underline;
+    text-underline-offset: .14em; text-decoration-thickness: .055em;
+  }
   .edit-panel {
     display: none; width: 340px; background: var(--panel);
     border-left: 1px solid var(--border); flex-direction: column;
@@ -1279,9 +1333,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .features li { margin: 2px 0; }
   body.fs header, body.fs .status, body.fs .toolbar, body.fs .dock, body.fs .edit-panel { display: none !important; }
-  body.fs .line { font-size: calc(2.3rem * var(--font-scale)); }
-  body.fs .line.current { font-size: calc(2.7rem * var(--font-scale)); }
-  body.fs .line.near { font-size: calc(2.4rem * var(--font-scale)); }
+  body.fs .line { font-size: calc(2.45rem * var(--font-scale)); }
   .modal-bg {
     display: none; position: fixed; inset: 0; background: rgba(0,0,0,.65);
     z-index: 100; align-items: center; justify-content: center;
@@ -1310,7 +1362,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .lyric-row { padding:7px 9px; border-radius:6px; cursor:pointer; font-size:.92rem;
     color:var(--dim); display:flex; gap:8px; }
   .lyric-row:hover { background:#21262d; color:var(--text); }
-  .lyric-row.current { background:rgba(63,185,80,.16); color:var(--current); font-weight:700; }
+  .lyric-row.current { background:transparent; color:#fff; font-weight:700; box-shadow:inset 3px 0 0 #fff; }
   .lyric-row .lt { font-family:Consolas,monospace; font-size:.75rem; padding-top:2px; flex-shrink:0; }
   .warn { background:rgba(210,153,34,.15); border:1px solid #d29922; color:#e3b341;
     padding:10px 18px; font-size:.88rem; display:none; }
@@ -1371,7 +1423,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <img src="/logo.png" alt="A Media Presenter TP" style="height:44px;width:auto" />
   <div>
     <h1>A Media Presenter TP — Auto</h1>
-    <div class="sub">MP3 → transcrição + teleprompter · v0.7 · programa offline</div>
+    <div class="sub">MP3 → transcrição + teleprompter · v0.8 · programa offline</div>
   </div>
   <div class="controls">
     <label class="btn primary" for="fileInput">Carregar áudio</label>
@@ -1557,7 +1609,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <div class="modal-bg" id="devModal"><div class="modal" style="text-align:center">
 <img src="/logo.png" style="height:90px" alt="logo"/><h3>Desenvolvedor</h3>
-<p><strong style="color:#fff;font-size:1.05rem">Alan Hércules Alves Ferreira</strong><br/>SCHAID TECH · A Media Presenter TP — Auto v0.7</p>
+<p><strong style="color:#fff;font-size:1.05rem">Alan Hércules Alves Ferreira</strong><br/>SCHAID TECH · A Media Presenter TP — Auto v0.8</p>
 <p>📸 <a style="color:var(--highlight)" target="_blank" href="https://instagram.com/alan.coruja">instagram.com/alan.coruja</a><br/>
 🎵 <a style="color:var(--highlight)" target="_blank" href="https://tiktok.com/@alan.coruja">tiktok.com/@alan.coruja</a><br/>
 ▶️ <a style="color:var(--highlight)" target="_blank" href="https://youtube.com/@aitech9558">youtube.com/@aitech9558</a></p>
@@ -1615,12 +1667,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   let fontScale = Math.min(1.8, Math.max(0.6, parseFloat(tpStore.get('tpFontScale'))||1));
   let editMode = false;
   let animId = null; let telaoWin=null; let blackout=false;
+  let scrollY = null; let lastScrollFrame = performance.now();
   const bc=("BroadcastChannel" in window)?new BroadcastChannel("tp-auto-telao"):null;
   let _linesSent="";
   function broadcastState(force){ if(!bc) return;
     const key=lines.length+"|"+(lines[0]?.text||"")+"|"+(lines[lines.length-1]?.text||"");
     const sendLines=force||key!==_linesSent; if(sendLines)_linesSent=key;
-    bc.postMessage({type:"state",lines:sendLines?lines:undefined,time:audio.currentTime||0,playing:!audio.paused,fontScale:fontScale,karaoke:karaoke,mirror:mirror,blackout:blackout}); }
+    bc.postMessage({type:"state",lines:sendLines?lines:undefined,time:audio.currentTime||0,playing:!audio.paused,rate:audio.playbackRate||1,fontScale:fontScale,karaoke:karaoke,mirror:mirror,blackout:blackout}); }
   setInterval(()=>broadcastState(false),250);
   if(bc) bc.onmessage=(e)=>{ if(e.data&&e.data.type==="hello") broadcastState(true); };
 
@@ -1816,13 +1869,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.documentElement.style.setProperty("--font-scale",fontScale); tpStore.set("tpFontScale",fontScale); broadcastState(); updateHighlight(audio.currentTime||0);
   }
 
-  function updateHighlight(t) {
-    if (!lines.length) return;
+  function smootherstep(x) {
+    x = Math.max(0, Math.min(1, x));
+    return x*x*x*(x*(x*6-15)+10);
+  }
+  function scrollFraction(t) {
+    if (!lines.length) return [0,0];
     let idx = 0;
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].start <= t) idx = i;
-      else break;
+      if (lines[i].start <= t) idx = i; else break;
     }
+    if (idx + 1 >= lines.length) return [idx, idx];
+    const start = lines[idx].start, nxt = lines[idx+1].start;
+    const interval = Math.max(.05, nxt-start);
+    const glide = Math.min(1.4, Math.max(.28, interval*.78));
+    const glideStart = nxt-glide;
+    return [idx, t <= glideStart ? idx : idx + smootherstep((t-glideStart)/glide)];
+  }
+
+  function updateHighlight(t) {
+    if (!lines.length) return;
+    const pos = scrollFraction(t), idx = pos[0], frac = pos[1];
     const els = tpContent.querySelectorAll(".line");
     els.forEach((el, i) => {
       el.classList.remove("current", "near", "past");
@@ -1831,22 +1898,34 @@ HTML_PAGE = r"""<!DOCTYPE html>
       else if (i < idx) el.classList.add("past");
       if (karaoke) {
         el.querySelectorAll(".kw").forEach(sp => {
-          const ws = parseFloat(sp.dataset.ws);
-          const we = parseFloat(sp.dataset.we);
+          const ws = parseFloat(sp.dataset.ws), we = parseFloat(sp.dataset.we);
           sp.classList.toggle("on", t >= ws && t < we + 0.05);
+          sp.classList.toggle("done", t >= we + 0.05);
         });
       }
     });
     arrow.classList.toggle("visible", lines.length > 0);
-    const cur = els[idx];
-    if (cur) {
+    const cur = els[idx], next = els[Math.min(idx+1, els.length-1)];
+    if (cur && next) {
       const wrapH = $("#tpScroll").clientHeight;
-      const targetY = cur.offsetTop - wrapH / 2 + cur.offsetHeight / 2;
+      const centerA = cur.offsetTop + cur.offsetHeight/2;
+      const centerB = next.offsetTop + next.offsetHeight/2;
+      const targetY = centerA + (centerB-centerA)*(frac-idx) - wrapH/2;
+      const now = performance.now();
+      const dt = Math.min(.05, Math.max(.001, (now-lastScrollFrame)/1000));
+      lastScrollFrame = now;
+      // Tocando: amortecimento crítico sobre um alvo já contínuo.
+      // Pausado/buscando/salto grande: encaixa direto, sem perseguir.
+      if (scrollY === null || audio.paused || isSeeking ||
+          Math.abs(targetY-scrollY) > wrapH*1.5) scrollY = targetY;
+      else scrollY += (targetY-scrollY) * (1 - Math.exp(-dt/.09));
       if (mirror) {
-        tpContent.style.transform = "scaleX(-1) translateY(" + (-targetY) + "px)";
-        tpContent.querySelectorAll(".line").forEach(l => { l.style.transform = "scaleX(-1)"; });
+        tpContent.style.transform = "scaleX(-1) translateY(" + (-scrollY) + "px)";
+        tpContent.querySelectorAll(".line").forEach(l => {
+          l.style.transform = l.classList.contains("current") ? "scale(-1.1,1.1)" : "scaleX(-1)";
+        });
       } else {
-        tpContent.style.transform = "translateY(" + (-targetY) + "px)";
+        tpContent.style.transform = "translateY(" + (-scrollY) + "px)";
         tpContent.querySelectorAll(".line").forEach(l => { l.style.transform = ""; });
       }
     }
